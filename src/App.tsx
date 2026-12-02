@@ -240,7 +240,7 @@ export const App: React.FC = () => {
       id: 'settings',
       label: t('Architecture & Shield', 'Arsitektur & Shield'),
       icon: Sliders,
-      badge: `${stats?.activeAnalyzersCount ?? 23}/${stats?.totalAnalyzersCount ?? 23}`,
+      badge: `${stats?.activeAnalyzersCount ?? 38}/${stats?.totalAnalyzersCount ?? 38}`,
     },
   ];
 
@@ -265,11 +265,11 @@ export const App: React.FC = () => {
                 THREATNEXUS
               </div>
               <div className="text-[9.5px] font-mono text-slate-500">
-                THREAT INTEL v3.3
+                THREAT INTEL v3.4
               </div>
             </div>
           </div>
-          <span className="w-2 h-2 rounded-full bg-emerald-400" title="All 23 Modules Online" />
+          <span className="w-2 h-2 rounded-full bg-emerald-400" title="All 38 Standalone Platforms Online" />
         </div>
 
         <nav className="flex-1 p-2.5 space-y-0.5">
@@ -313,7 +313,7 @@ export const App: React.FC = () => {
             </div>
             <div className="flex items-center justify-between">
               <span>MODULES</span>
-              <span className="text-sky-400">{stats?.activeAnalyzersCount ?? 23} KEYLESS</span>
+              <span className="text-sky-400">{stats?.activeAnalyzersCount ?? 38} KEYLESS</span>
             </div>
           </div>
         </div>
@@ -465,8 +465,8 @@ export const App: React.FC = () => {
                 <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
                 <div className="text-xs font-mono text-sky-300">
                   {t(
-                    'ORCHESTRATING 23 PARALLEL INTELLIGENCE MODULES + INFRASTRUCTURE AUTO-PIVOT...',
-                    'MENJALANKAN 23 MODUL INTELIJEN PARALEL + AUTO-PIVOT INFRASTRUKTUR...'
+                    'ORCHESTRATING 38 STANDALONE THREAT INTEL PLATFORMS + INFRASTRUCTURE AUTO-PIVOT...',
+                    'MENJALANKAN 38 PLATFORM THREAT INTEL TERPISAH + AUTO-PIVOT INFRASTRUKTUR...'
                   )}
                 </div>
               </div>
@@ -493,8 +493,8 @@ export const App: React.FC = () => {
                       </h1>
                       <p className="mt-1 text-xs text-slate-400 max-w-3xl">
                         {t(
-                          'Correlates 35+ global intelligence feeds (VirusTotal Multi-AV, AbuseIPDB S100, Shodan, OTX, PoC-in-GitHub, Nuclei Templates, RIPE Stat RPKI, abuse.ch SSLBL SHA1, Spamhaus DROP, Feodo C2, EPSS & CISA KEV) across 23 parallel modules with Diamond-Model Campaign Clustering.',
-                          'Mengkorelasikan 35+ feed ancaman global (VirusTotal Multi-AV, AbuseIPDB S100, Shodan, OTX, PoC-in-GitHub, Nuclei Templates, RIPE Stat RPKI, abuse.ch SSLBL SHA1, Spamhaus DROP, Feodo C2, EPSS & CISA KEV) lintas 23 modul paralel dengan Klastering Kampanye Diamond-Model.'
+                          'Correlates 38 standalone, unmerged threat intelligence platforms (AbuseIPDB S100, StopForumSpam, SANS DShield, Spamhaus DROP, FireHOL, Blocklist.de, IPsum, Shodan, OTX, PoC-in-GitHub, Nuclei, RIPE RPKI, abuse.ch Feodo/SSLBL, EPSS & CISA KEV) with Diamond-Model Campaign Clustering.',
+                          'Mengkorelasikan 38 platform threat intelligence terpisah tanpa digabung (AbuseIPDB S100, StopForumSpam, SANS DShield, Spamhaus DROP, FireHOL, Blocklist.de, IPsum, Shodan, OTX, PoC-in-GitHub, Nuclei, RIPE RPKI, abuse.ch Feodo/SSLBL, EPSS & CISA KEV) dengan Klastering Kampanye Diamond-Model.'
                         )}
                       </p>
                     </div>
@@ -579,9 +579,9 @@ export const App: React.FC = () => {
                       {t('ACTIVE MODULES', 'MODUL AKTIF')}
                     </div>
                     <div className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-emerald-400">
-                      {stats?.activeAnalyzersCount ?? 23}{' '}
+                      {stats?.activeAnalyzersCount ?? 38}{' '}
                       <span className="text-sm text-slate-600">
-                        / {stats?.totalAnalyzersCount ?? 23}
+                        / {stats?.totalAnalyzersCount ?? 38}
                       </span>
                     </div>
                     <div className="mt-1 text-[11px] font-mono text-slate-500">

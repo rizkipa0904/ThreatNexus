@@ -7,10 +7,10 @@ import {
   VerdictLevel,
 } from '../shared/types';
 
-const FALLBACK_HISTORY_LS_KEY = 'threatnexus_browser_history_v33';
+const FALLBACK_HISTORY_LS_KEY = 'threatnexus_browser_history_v34';
 const CACHE_TTL_LS_KEY = 'threatnexus_browser_cache_ttl_ms';
 
-const IDB_NAME = 'threatnexus_store_v33';
+const IDB_NAME = 'threatnexus_store_v34';
 const IDB_VERSION = 1;
 const STORE_HISTORY = 'investigations';
 const STORE_CACHE = 'ioc_cache';

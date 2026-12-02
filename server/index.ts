@@ -35,11 +35,23 @@ export function createApp() {
   const investigateLimiter = createRateLimiter(35, 60_000);
   const bulkLimiter = createRateLimiter(10, 60_000);
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    if (getCisaKevStats().count === 0) void ensureCisaKevLoaded(false);
-    if (getFeodoStats().count === 0) void ensureBotnetFeedsLoaded(false);
-    if (getOpenPhishStats().count === 0) void ensurePhishingFeedsLoaded(false);
-    if (getInfraReputationStats().ipCount === 0) void ensureInfraReputationLoaded(false);
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    const needsWarmup =
+      getCisaKevStats().count === 0 ||
+      getFeodoStats().count === 0 ||
+      getInfraReputationStats().ipCount === 0;
+
+    if (needsWarmup) {
+      await Promise.race([
+        Promise.all([
+          ensureCisaKevLoaded(false),
+          ensureBotnetFeedsLoaded(false),
+          ensurePhishingFeedsLoaded(false),
+          ensureInfraReputationLoaded(false),
+        ]),
+        new Promise<void>((resolve) => setTimeout(resolve, 4200)),
+      ]);
+    }
 
     const kev = getCisaKevStats();
     const feodo = getFeodoStats();
@@ -51,7 +63,7 @@ export function createApp() {
     res.json({
       status: 'ok',
       architecture: 'Stateless Serverless + Zero-Rate-Limit Failover Shield + Browser Storage',
-      platform: 'ThreatNexus Enterprise v3.3',
+      platform: 'ThreatNexus Enterprise v3.4',
       nodeVersion: process.version,
       memoryMb: Math.round(process.memoryUsage().rss / 1024 / 1024),
       activeAnalyzers: providers.length,

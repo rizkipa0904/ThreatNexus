@@ -14,29 +14,32 @@ import {
 } from '../shared/types';
 import { extractIocsFromText, parseIOC } from './iocParser';
 import {
-  analyzeAbuseIpDb,
   analyzeAlienVaultOtx,
-  analyzeAttackerFeeds,
-  analyzeBotnetC2,
-  analyzeCirclAndNvd,
-  analyzeCybercrimeCidrs,
-  analyzeDnsblMatrix,
+  analyzeCirclCveAndNsrlSplit,
   analyzeDnsTlsCt,
   analyzeGreyNoise,
-  analyzeIpInfoBgp,
-  analyzePhishingIntel,
+  analyzeIpGeoAndBgpSplit,
   analyzeRdapWhois,
   analyzeShodanInternetDb,
   analyzeTeamCymruMhr,
   analyzeTorAndAnonymizer,
   analyzeUrlScan,
-  analyzeVirusTotalConsensus,
   fetchEpssBatch,
 } from './analyzers';
-import { lookupCisaKev } from './feeds';
-import { enrichVulnerabilitiesAndBuildAnalyzer } from './exploitIntel';
 import {
-  analyzeRpkiAndEmailPosture,
+  analyzeAbuseSourcesSplit,
+  analyzeAttackerFeedsSplit,
+  analyzeCidrsSplit,
+  analyzeDnsblsSplit,
+  analyzeFeodoTrackerOnly,
+  analyzePhishingSplit,
+  analyzeStandaloneMultiAvSandbox,
+  makeStandaloneNA,
+} from './standaloneAnalyzers';
+import { lookupCisaKev } from './feeds';
+import { enrichVulnerabilitiesAndBuildAnalyzers } from './exploitIntel';
+import {
+  analyzeRpkiAndEmailPostureSplit,
   analyzeSslblAndTlsForensics,
 } from './postureAnalyzers';
 import { correlateMitreAttack } from './mitreEngine';
@@ -161,26 +164,26 @@ export async function runInvestigation(
   const { ioc, defanged, type: iocType, extractedHost } = parsed;
 
   // ==========================================================================
-  // STAGE 1: Direct Artifact Analyzers + Resilient DNS/TLS/CT
+  // STAGE 1: Direct Artifact Analyzers + Resilient DNS/CT
   // ==========================================================================
   const [
     dnsBundle,
     otxRes,
     urlscanRes,
-    phishingRes,
-    circlNvdRes,
+    phishingSplit,
+    circlSplit,
     rdapRes,
   ] = await Promise.all([
     analyzeDnsTlsCt(ioc, iocType, playbook, lang, extractedHost, forceRefresh),
     analyzeAlienVaultOtx(ioc, iocType, lang, forceRefresh),
     analyzeUrlScan(ioc, iocType, lang, extractedHost, forceRefresh),
-    analyzePhishingIntel(ioc, iocType, lang, extractedHost),
-    analyzeCirclAndNvd(ioc, iocType, lang, forceRefresh),
+    analyzePhishingSplit(ioc, iocType, lang, extractedHost),
+    analyzeCirclCveAndNsrlSplit(ioc, iocType, lang, forceRefresh),
     playbook === 'fast'
       ? Promise.resolve(
           makeNotApplicable(
             'rdap_whois',
-            'RDAP WHOIS & NRD Age Engine',
+            'RDAP WHOIS Registry',
             'Exposure & Infrastructure',
             tr(lang, 'Skipped in Fast Triage mode.', 'Dilewati pada mode Fast Triage.')
           )
@@ -188,9 +191,12 @@ export async function runInvestigation(
       : analyzeRdapWhois(ioc, iocType, lang, extractedHost, forceRefresh),
   ]);
 
+  const { openPhishRes, phishingDbRes } = phishingSplit;
+  const { circlCveRes, circlNsrlRes } = circlSplit;
+
   const crossMd5 =
-    (typeof circlNvdRes.raw?.md5 === 'string' && /^[a-f0-9]{32}$/i.test(circlNvdRes.raw.md5)
-      ? circlNvdRes.raw.md5
+    (typeof circlNsrlRes.raw?.md5 === 'string' && /^[a-f0-9]{32}$/i.test(circlNsrlRes.raw.md5)
+      ? circlNsrlRes.raw.md5
       : undefined) ||
     (typeof otxRes.raw?.md5 === 'string' && /^[a-f0-9]{32}$/i.test(otxRes.raw.md5)
       ? otxRes.raw.md5
@@ -222,7 +228,7 @@ export async function runInvestigation(
   }
 
   // ==========================================================================
-  // STAGE 2: Parallel Infrastructure, Blocklist, CIDR, Tor, DNSBL & C2 Engines
+  // STAGE 2: Parallel Standalone Platform Engines (Zero Merged Cards!)
   // ==========================================================================
   const isIpv4 = Boolean(targetIp && /^\d+\.\d+\.\d+\.\d+$/.test(targetIp));
   const naReason =
@@ -240,43 +246,65 @@ export async function runInvestigation(
 
   const [
     cymruMhrRes,
-    abuseIpDbRes,
+    abuseSplit,
     shodanRes,
     greynoiseRes,
-    ipinfoRes,
-    cidrRes,
-    attackerRes,
-    dnsblRes,
-    botnetC2Res,
+    geoBgpSplit,
+    cidrSplit,
+    attackerCards,
+    dnsblCards,
+    feodoOutcome,
   ] = await Promise.all([
     cymruMhrPromise,
     targetIp && isIpv4
-      ? analyzeAbuseIpDb(targetIp, lang, forceRefresh, pivotedFrom)
-      : Promise.resolve(makeNotApplicable('abuseipdb', 'AbuseIPDB S100 Reputation', 'Reputation & Blocklists', naReason)),
+      ? analyzeAbuseSourcesSplit(targetIp, lang, forceRefresh, pivotedFrom)
+      : Promise.resolve({
+          abuseIpDbS100Res: makeStandaloneNA('abuseipdb_s100', 'AbuseIPDB S100', 'Reputation & Blocklists', naReason),
+          stopForumSpamRes: makeStandaloneNA('stopforumspam', 'StopForumSpam Live', 'Reputation & Blocklists', naReason),
+          sansDshieldRes: makeStandaloneNA('sans_dshield', 'SANS ISC DShield', 'Reputation & Blocklists', naReason),
+        }),
     targetIp && isIpv4
       ? analyzeShodanInternetDb(targetIp, lang, forceRefresh, pivotedFrom)
       : Promise.resolve(makeNotApplicable('shodan_internetdb', 'Shodan InternetDB', 'Exposure & Infrastructure', naReason)),
     targetIp && isIpv4
       ? analyzeGreyNoise(targetIp, lang, forceRefresh, pivotedFrom)
-      : Promise.resolve(makeNotApplicable('greynoise', 'GreyNoise & Scanner Intelligence', 'Exposure & Infrastructure', naReason)),
+      : Promise.resolve(makeNotApplicable('greynoise', 'GreyNoise Community', 'Exposure & Infrastructure', naReason)),
     targetIp
-      ? analyzeIpInfoBgp(targetIp, lang, forceRefresh, pivotedFrom)
-      : Promise.resolve(makeNotApplicable('ipinfo_bgp', 'Multi-Geo & Team Cymru BGP', 'Exposure & Infrastructure', naReason)),
+      ? analyzeIpGeoAndBgpSplit(targetIp, lang, forceRefresh, pivotedFrom)
+      : Promise.resolve({
+          ipGeoRes: makeStandaloneNA('ip_geo', 'IP Geolocation & ISP', 'Exposure & Infrastructure', naReason),
+          cymruBgpRes: makeStandaloneNA('cymru_bgp', 'Team Cymru BGP ASN', 'Exposure & Infrastructure', naReason),
+          raw: {} as Record<string, unknown>,
+        }),
     targetIp && isIpv4
-      ? analyzeCybercrimeCidrs(targetIp, lang, pivotedFrom)
-      : Promise.resolve(makeNotApplicable('cybercrime_cidrs', 'Spamhaus DROP & FireHOL L1 CIDRs', 'Reputation & Blocklists', naReason)),
+      ? analyzeCidrsSplit(targetIp, lang, pivotedFrom)
+      : Promise.resolve({
+          spamhausDropRes: makeStandaloneNA('spamhaus_drop', 'Spamhaus DROP', 'Reputation & Blocklists', naReason),
+          fireholL1Res: makeStandaloneNA('firehol_l1', 'FireHOL Level-1', 'Reputation & Blocklists', naReason),
+        }),
     targetIp && isIpv4
-      ? analyzeAttackerFeeds(targetIp, lang, pivotedFrom)
-      : Promise.resolve(makeNotApplicable('attacker_feeds', 'Blocklist.de, IPsum 30+, GreenSnow & ET', 'Reputation & Blocklists', naReason)),
-    targetIp || extractedHost
-      ? analyzeDnsblMatrix(isIpv4 ? targetIp : null, extractedHost, lang, forceRefresh, pivotedFrom)
-      : Promise.resolve(makeNotApplicable('dnsbl_matrix', 'Multi-DNSBL & Domain URI Matrix', 'Reputation & Blocklists', naReason)),
+      ? analyzeAttackerFeedsSplit(targetIp, lang, pivotedFrom)
+      : Promise.resolve([
+          makeStandaloneNA('blocklist_de', 'Blocklist.de', 'Reputation & Blocklists', naReason),
+          makeStandaloneNA('ipsum', 'IPsum (30+ Lists)', 'Reputation & Blocklists', naReason),
+          makeStandaloneNA('greensnow', 'GreenSnow', 'Reputation & Blocklists', naReason),
+          makeStandaloneNA('cins_army', 'CINS Score CI Army', 'Reputation & Blocklists', naReason),
+          makeStandaloneNA('proofpoint_et', 'Proofpoint EmergingThreats', 'Reputation & Blocklists', naReason),
+        ]),
+    analyzeDnsblsSplit(isIpv4 ? targetIp : null, extractedHost, lang, pivotedFrom),
     targetIp && isIpv4
-      ? analyzeBotnetC2(targetIp, lang, pivotedFrom)
-      : Promise.resolve(makeNotApplicable('botnet_c2', 'abuse.ch Feodo C2 & SSLBL', 'Malware, Phishing & C2', naReason)),
+      ? analyzeFeodoTrackerOnly(targetIp, lang, pivotedFrom)
+      : Promise.resolve({
+          inSslblIp: false,
+          feodoRes: makeStandaloneNA('feodo_c2', 'abuse.ch Feodo Tracker', 'Malware, Phishing & C2', naReason),
+        }),
   ]);
 
-  const ipinfoRaw = (ipinfoRes.raw || {}) as Record<string, unknown>;
+  const { abuseIpDbS100Res, stopForumSpamRes, sansDshieldRes } = abuseSplit;
+  const { ipGeoRes, cymruBgpRes, raw: ipinfoRaw } = geoBgpSplit;
+  const { spamhausDropRes, fireholL1Res } = cidrSplit;
+  const { feodoRes } = feodoOutcome;
+
   const torRes =
     targetIp && isIpv4
       ? await analyzeTorAndAnonymizer(
@@ -286,7 +314,7 @@ export async function runInvestigation(
           Boolean(ipinfoRaw.hosting),
           pivotedFrom
         )
-      : makeNotApplicable('tor_anonymizer', 'Tor Exit & Proxy/Hosting Telemetry', 'Exposure & Infrastructure', naReason);
+      : makeNotApplicable('tor_project', 'Tor Project Exit Directory', 'Exposure & Infrastructure', naReason);
 
   // ==========================================================================
   // STAGE 3: CISA KEV + FIRST.org EPSS + Multi-CVE Correlation
@@ -320,11 +348,11 @@ export async function runInvestigation(
           'Kerentanan publik teridentifikasi pada layanan host.'
         );
 
-      if (iocType === 'cve' && circlNvdRes.raw) {
-        cvssScore = (circlNvdRes.raw.cvssScore as number | null) ?? null;
-        const s = String(circlNvdRes.raw.severity || '');
+      if (iocType === 'cve' && circlCveRes.raw) {
+        cvssScore = (circlCveRes.raw.cvssScore as number | null) ?? null;
+        const s = String(circlCveRes.raw.severity || '');
         if (s === 'CRITICAL' || s === 'HIGH' || s === 'MEDIUM' || s === 'LOW') severity = s;
-        if (circlNvdRes.raw.description) summary = String(circlNvdRes.raw.description);
+        if (circlCveRes.raw.description) summary = String(circlCveRes.raw.description);
       } else if (idx < 4 && playbook !== 'fast') {
         const quick = await enrichCveQuickSummary(cveId);
         cvssScore = quick.cvssScore;
@@ -497,15 +525,15 @@ export async function runInvestigation(
   const shodanCpes = Array.isArray(shodanRaw.cpes) ? (shodanRaw.cpes as string[]) : [];
   const shodanTags = Array.isArray(shodanRaw.tags) ? (shodanRaw.tags as string[]) : [];
 
-  const [exploitPocRes, rpkiEmailOutcome, sslblTlsOutcome] = await Promise.all([
-    enrichVulnerabilitiesAndBuildAnalyzer({
+  const [exploitSplit, rpkiEmailOutcome, sslblTlsOutcome] = await Promise.all([
+    enrichVulnerabilitiesAndBuildAnalyzers({
       iocType,
       vulnerabilities: correlatedVulns,
       lang,
       forceRefresh,
       maxCvesToCheck: playbook === 'fast' ? 2 : 5,
     }),
-    analyzeRpkiAndEmailPosture({
+    analyzeRpkiAndEmailPostureSplit({
       ioc,
       iocType,
       targetIp: isIpv4 ? targetIp : null,
@@ -528,6 +556,9 @@ export async function runInvestigation(
     }),
   ]);
 
+  const { pocGithubRes, nucleiRes } = exploitSplit;
+  const { rpkiRes, emailPostureRes } = rpkiEmailOutcome;
+
   const allHostnames = Array.from(
     new Set(
       [
@@ -541,10 +572,11 @@ export async function runInvestigation(
   const isKnownPublicBenign = Boolean(targetIp && KNOWN_PUBLIC_BENIGN_IPS[targetIp]);
   const isOtxWhitelistedBenign =
     otxRes.status === 'benign' &&
-    phishingRes.status !== 'malicious' &&
-    botnetC2Res.status !== 'malicious' &&
+    openPhishRes.status !== 'malicious' &&
+    phishingDbRes.status !== 'malicious' &&
+    feodoRes.status !== 'malicious' &&
     sslblTlsOutcome.result.status !== 'malicious' &&
-    abuseIpDbRes.status !== 'malicious';
+    abuseIpDbS100Res.status !== 'malicious';
   const isBenignRiot = Boolean(gnRaw.riot) || isKnownPublicBenign || isOtxWhitelistedBenign;
 
   const liveCert = sslblTlsOutcome.cert;
@@ -594,70 +626,59 @@ export async function runInvestigation(
     isBenignRiot,
   };
 
-  // Collect all independent vendor/feed flags to feed Keyless Multi-Vendor Consensus (100% honest source attribution)
-  const flaggedVendors: string[] = [];
-  if (Boolean(abuseIpDbRes.raw?.inAbuseIpDbS100)) {
-    flaggedVendors.push('AbuseIPDB S100 (100%)');
-  }
-  const sfsConf = Number(((abuseIpDbRes.raw?.stopForumSpam as { confidence?: number } | undefined)?.confidence) || 0);
-  if (sfsConf >= 50) flaggedVendors.push(`StopForumSpam (${Math.round(sfsConf)}%)`);
-  const dshieldAttacks = Number(((abuseIpDbRes.raw?.sansDshield as { attacks?: number } | undefined)?.attacks) || 0);
-  if (dshieldAttacks > 0) flaggedVendors.push(`SANS ISC DShield (${dshieldAttacks})`);
-  if (greynoiseRes.status === 'malicious') flaggedVendors.push('GreyNoise Malicious');
-  if (torRes.status === 'malicious') flaggedVendors.push('Tor Project Exit');
-  if (cidrRes.status === 'malicious') flaggedVendors.push('Spamhaus/FireHOL CIDR');
-  if (attackerRes.status === 'malicious' && Array.isArray(attackerRes.raw?.sources)) {
-    for (const s of (attackerRes.raw.sources as string[]).slice(0, 4)) flaggedVendors.push(s);
-  }
-  if (dnsblRes.status === 'malicious' && Array.isArray(dnsblRes.raw?.hits)) {
-    for (const h of (dnsblRes.raw.hits as { name: string }[]).slice(0, 4)) flaggedVendors.push(h.name);
-  }
-  if (botnetC2Res.status === 'malicious') flaggedVendors.push('abuse.ch Botnet C2');
-  if (sslblTlsOutcome.result.status === 'malicious') flaggedVendors.push('abuse.ch SSLBL Cert SHA1');
-  if (rpkiEmailOutcome.rpkiStatus === 'invalid') flaggedVendors.push('RIPE RPKI Invalid');
-  if (phishingRes.status === 'malicious') flaggedVendors.push('OpenPhish');
-  if (urlscanRes.status === 'malicious') flaggedVendors.push('URLScan.io');
-  if (otxRes.status === 'malicious') flaggedVendors.push('AlienVault OTX');
-  if (shodanRes.status === 'malicious') flaggedVendors.push('Shodan Vuln/Tag');
-
-  const vtRes = await analyzeVirusTotalConsensus({
+  // Standalone Multi-AV Sandbox & VirusTotal Portal Reference (100% isolated — zero cross-feed mixing!)
+  const vtRes = await analyzeStandaloneMultiAvSandbox({
     ioc,
     iocType,
     lang,
     forceRefresh,
-    cymruAvPercent: typeof cymruMhrRes.raw?.avPercent === 'number' ? cymruMhrRes.raw.avPercent : 0,
-    flaggedVendors,
-    totalVendorsEvaluated: 32,
     isBenignRiot,
   });
 
   // ==========================================================================
-  // STAGE 5: MITRE ATT&CK Correlation & Calibrated Risk Scoring
+  // STAGE 5: MITRE ATT&CK Correlation & Calibrated Risk Scoring (38 Standalone Platforms)
   // ==========================================================================
   const preliminaryAnalyzers: AnalyzerResult[] = [
+    // Reputation & Blocklists (14 standalone)
+    abuseIpDbS100Res,
+    stopForumSpamRes,
+    sansDshieldRes,
+    spamhausDropRes,
+    fireholL1Res,
+    ...attackerCards,
+    ...dnsblCards,
+    // Malware, Phishing & C2 (9 standalone)
     vtRes,
-    abuseIpDbRes,
-    shodanRes,
     otxRes,
-    cybercrimeCidrsFirst(cidrRes),
-    attackerRes,
-    botnetC2Res,
+    feodoRes,
     sslblTlsOutcome.result,
-    torRes,
-    dnsblRes,
-    greynoiseRes,
-    ipinfoRes,
+    openPhishRes,
+    phishingDbRes,
     urlscanRes,
-    phishingRes,
     cymruMhrRes,
-    circlNvdRes,
-    firstEpssAnalyzer,
-    cisaKevAnalyzer,
-    exploitPocRes,
+    circlNsrlRes,
+    // Exposure & Infrastructure (9 standalone)
+    shodanRes,
+    greynoiseRes,
+    torRes,
+    ipGeoRes,
+    cymruBgpRes,
+    rpkiRes,
     rdapRes,
     dnsBundle.result,
-    rpkiEmailOutcome.result,
+    emailPostureRes,
+    // Vulnerability & ATT&CK (5 + mitre = 6 standalone)
+    circlCveRes,
+    firstEpssAnalyzer,
+    cisaKevAnalyzer,
+    pocGithubRes,
+    nucleiRes,
   ];
+
+  const anyAttackerMalicious = attackerCards.some((c) => c.status === 'malicious');
+  const anyDnsblMalicious = dnsblCards.some((c) => c.status === 'malicious');
+  const anyCidrMalicious = spamhausDropRes.status === 'malicious' || fireholL1Res.status === 'malicious';
+  const anyPhishingMalicious = openPhishRes.status === 'malicious' || phishingDbRes.status === 'malicious';
 
   const allTagsSet = new Set<string>();
   const malwareFamiliesSet = new Set<string>();
@@ -692,20 +713,20 @@ export async function runInvestigation(
     vulnerabilities: correlatedVulns,
     isScanner:
       Boolean(gnRaw.noise && gnRaw.classification !== 'benign') ||
-      attackerRes.status === 'malicious' ||
+      anyAttackerMalicious ||
       shodanTags.includes('scanner') ||
       tagBlob.includes('scanner'),
     isBruteforce:
-      attackerRes.status === 'malicious' ||
+      anyAttackerMalicious ||
       tagBlob.includes('bruteforce'),
     isPhishing:
-      phishingRes.status === 'malicious' ||
+      anyPhishingMalicious ||
       tagBlob.includes('phishing'),
     isC2:
-      botnetC2Res.status === 'malicious' ||
+      feodoRes.status === 'malicious' ||
       sslblTlsOutcome.result.status === 'malicious' ||
-      dnsblRes.status === 'malicious' ||
-      cidrRes.status === 'malicious' ||
+      anyDnsblMalicious ||
+      anyCidrMalicious ||
       tagBlob.includes('c2') ||
       tagBlob.includes('botnet'),
     isRansomware:
@@ -852,7 +873,7 @@ export async function runInvestigation(
   let verdict: VerdictLevel = 'CLEAN';
   if (isBenignRiot && finalScore <= 15 && maliciousFeedCount === 0) {
     verdict = 'BENIGN';
-  } else if (circlNvdRes.status === 'benign' && finalScore <= 10 && ['md5', 'sha1', 'sha256'].includes(iocType)) {
+  } else if (circlNsrlRes.status === 'benign' && finalScore <= 10 && ['md5', 'sha1', 'sha256'].includes(iocType)) {
     verdict = 'BENIGN';
   } else if (finalScore >= 80) {
     verdict = 'CRITICAL';
@@ -942,10 +963,6 @@ export async function runInvestigation(
   };
 }
 
-function cybercrimeCidrsFirst(r: AnalyzerResult) {
-  return r;
-}
-
 function computeNormalizedModuleScore(
   a: AnalyzerResult,
   maxEpss: number,
@@ -963,13 +980,13 @@ function computeNormalizedModuleScore(
   if (a.providerId === 'cymru_mhr' && typeof a.raw?.avPercent === 'number') {
     return Math.min(100, Math.round(a.raw.avPercent));
   }
-  if (a.providerId === 'circl_nvd' && typeof a.raw?.cvssScore === 'number') {
+  if (a.providerId === 'circl_nvd_cve' && typeof a.raw?.cvssScore === 'number') {
     return Math.min(100, Math.round(a.raw.cvssScore * 10));
   }
   if (a.providerId === 'mitre_attack') {
     return mitreCount > 0 ? Math.min(95, 25 + mitreCount * 15) : 0;
   }
-  if (a.providerId === 'tor_anonymizer') {
+  if (a.providerId === 'tor_project') {
     if (a.status === 'malicious') return 85;
     if (a.status === 'suspicious') return 45;
     return 10;
@@ -977,14 +994,6 @@ function computeNormalizedModuleScore(
   if (a.providerId === 'greynoise') {
     if (a.status === 'malicious') return 88;
     if (a.status === 'suspicious') return 48;
-    return 0;
-  }
-  if (a.providerId === 'cybercrime_cidrs' || a.providerId === 'botnet_c2' || a.providerId === 'phishing_intel') {
-    return a.status === 'malicious' ? 98 : 0;
-  }
-  if (a.providerId === 'attacker_feeds' || a.providerId === 'dnsbl_matrix') {
-    if (a.status === 'malicious') return Math.min(100, Math.max(70, Math.round(a.scoreContribution * 1.65)));
-    if (a.status === 'suspicious') return Math.min(65, Math.max(35, Math.round(a.scoreContribution * 1.6)));
     return 0;
   }
   if (a.scoreContribution > 0) {

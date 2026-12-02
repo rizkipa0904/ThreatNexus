@@ -1,240 +1,28 @@
-import crypto from 'crypto';
 import dns from 'dns/promises';
 import {
   AnalyzerResult,
   IOCType,
   Language,
   PlaybookMode,
-  ProviderConfigStatus,
 } from '../shared/types';
 import {
   executeWithResilience,
   shieldedFetchJson,
 } from './rateLimitShield';
 import {
-  lookupAbuseIpDbS100,
   lookupAttackerIpFeeds,
-  lookupBotnetC2,
-  lookupCybercrimeCidrs,
-  lookupPhishingFeeds,
   lookupTorExitNode,
 } from './feeds';
 import { isSafePublicIp } from './security';
+import {
+  getStandaloneProviderCatalog,
+  makeStandaloneNA,
+} from './standaloneAnalyzers';
 
-const USER_AGENT = 'Mozilla/5.0 (compatible; ThreatNexus-Enterprise/3.1)';
+const USER_AGENT = 'Mozilla/5.0 (compatible; ThreatNexus-Enterprise/3.4)';
 const tr = (lang: Language, en: string, id: string) => (lang === 'id' ? id : en);
 
-export function getProviderCatalog(): ProviderConfigStatus[] {
-  return [
-    {
-      id: 'virustotal',
-      name: 'Multi-AV & Vendor Consensus (VT Link)',
-      descriptionEn: '100% keyless multi-engine AV sandbox plugins (ClamAV/YARA), Team Cymru MHR, & 32-source vendor consensus with direct VirusTotal portal link.',
-      descriptionId: 'Konsensus multi-engine AV sandbox 100% keyless (ClamAV/YARA), Team Cymru MHR, & 32 sumber vendor dengan tautan langsung VirusTotal.',
-      supportedTypes: ['ipv4', 'domain', 'url', 'md5', 'sha1', 'sha256'],
-      method: 'Keyless Consensus',
-      failoverChain: 'OTX Multi-AV Plugins + Cymru MHR + 32-Vendor Consensus (Zero API Key)',
-    },
-    {
-      id: 'abuseipdb',
-      name: 'AbuseIPDB S100 & Community Abuse',
-      descriptionEn: '100% keyless 115,000+ verified 100%-confidence AbuseIPDB S100 attackers (1d+7d) corroborated with StopForumSpam & SANS ISC DShield.',
-      descriptionId: '100% keyless 115.000+ IP AbuseIPDB S100 confidence 100% (1d+7d) dikorelasikan dengan StopForumSpam & SANS ISC DShield.',
-      supportedTypes: ['ipv4', 'domain', 'url'],
-      method: 'Keyless RAM + Live API',
-      failoverChain: 'AbuseIPDB S100 (1d+7d) + StopForumSpam + SANS DShield (Zero API Key)',
-    },
-    {
-      id: 'shodan_internetdb',
-      name: 'Shodan InternetDB',
-      descriptionEn: 'Exposed open TCP ports, CPE service fingerprints, hostnames, tags, and public CVEs.',
-      descriptionId: 'Port TCP terbuka, fingerprint layanan CPE, hostname, tag, dan CVE publik.',
-      supportedTypes: ['ipv4', 'domain', 'url'],
-      method: 'REST JSON',
-      failoverChain: 'Shodan InternetDB → Singleflight + SWR Shield',
-    },
-    {
-      id: 'otx',
-      name: 'AlienVault OTX Exchange',
-      descriptionEn: 'Global threat intelligence pulses, malware families, APT adversaries, and passive DNS.',
-      descriptionId: 'Threat pulses global, keluarga malware, atribusi APT, dan passive DNS.',
-      supportedTypes: ['ipv4', 'ipv6', 'domain', 'url', 'md5', 'sha1', 'sha256', 'cve'],
-      method: 'REST JSON',
-      failoverChain: 'OTX v1 Public → Token Pacer + SWR Backup',
-    },
-    {
-      id: 'cybercrime_cidrs',
-      name: 'Spamhaus DROP & FireHOL L1 CIDRs',
-      descriptionEn: 'Bitwise CIDR matching against hijacked cybercrime netblocks (Spamhaus DROP, FireHOL L1, SFS).',
-      descriptionId: 'Pencocokan subnet CIDR kejahatan siber (Spamhaus DROP, FireHOL Level-1, SFS Toxic).',
-      supportedTypes: ['ipv4', 'domain', 'url'],
-      method: 'RAM Bitwise CIDR',
-      failoverChain: 'Local In-Memory Radix/CIDR (Zero Rate Limit)',
-    },
-    {
-      id: 'attacker_feeds',
-      name: 'Blocklist.de, IPsum 30+, GreenSnow & ET',
-      descriptionEn: '60,000+ active brute-force, exploit, scanner, CINS Army, and Proofpoint ET compromised IPs.',
-      descriptionId: '60.000+ IP penyerang brute-force, scanner, CINS Army, IPsum 30+ list, & Proofpoint ET.',
-      supportedTypes: ['ipv4', 'domain', 'url'],
-      method: 'RAM Hash Index',
-      failoverChain: '5-Feed Consensus Index (Zero Rate Limit)',
-    },
-    {
-      id: 'botnet_c2',
-      name: 'abuse.ch Feodo C2 & SSLBL',
-      descriptionEn: 'Active & historical Botnet C2 servers (Emotet, QakBot, Pikabot, Dridex) and malicious SSL C2s.',
-      descriptionId: 'Server Botnet C2 aktif/historis (Emotet, QakBot, Pikabot, Dridex) & blacklist SSL C2.',
-      supportedTypes: ['ipv4', 'domain', 'url'],
-      method: 'RAM Feed Index',
-      failoverChain: 'Feodo Tracker + SSLBL Dual Feed (Zero Rate Limit)',
-    },
-    {
-      id: 'sslbl_tls_forensics',
-      name: 'abuse.ch SSLBL SHA1 & X.509 Forensics',
-      descriptionEn: 'SSRF-safe live X.509 certificate inspection matching SHA1 thumbprints against abuse.ch SSLBL C2 blacklist.',
-      descriptionId: 'Inspeksi sertifikat X.509 live aman-SSRF & pencocokan SHA1 terhadap blacklist C2 abuse.ch SSLBL.',
-      supportedTypes: ['ipv4', 'domain', 'url', 'sha1'],
-      method: 'Live TLS + RAM SHA1',
-      failoverChain: 'Live X.509 Handshake → abuse.ch SSLBL SHA1 CSV Index',
-    },
-    {
-      id: 'tor_anonymizer',
-      name: 'Tor Exit & Proxy/Hosting Telemetry',
-      descriptionEn: 'Official Tor Project bulk exit node registry, anonymizing proxy, and bulletproof/hosting detection.',
-      descriptionId: 'Registri resmi Tor Exit Node, deteksi proxy anonim, dan infrastruktur datacenter/hosting.',
-      supportedTypes: ['ipv4', 'domain', 'url'],
-      method: 'RAM + Geo/ISP',
-      failoverChain: 'Tor Bulk List + ip-api Hosting Flags',
-    },
-    {
-      id: 'dnsbl_matrix',
-      name: 'Multi-DNSBL & Domain URI Matrix',
-      descriptionEn: 'Real-time parallel DNSBL lookups across DroneBL, Barracuda BRBL, SpamCop, SORBS, & SURBL.',
-      descriptionId: 'Kueri paralel DNSBL real-time ke DroneBL, Barracuda BRBL, SpamCop, SORBS, & SURBL.',
-      supportedTypes: ['ipv4', 'domain', 'url'],
-      method: 'UDP/TCP DNSBL',
-      failoverChain: '5 Distributed DNSBL Zones (Zero API Quota)',
-    },
-    {
-      id: 'greynoise',
-      name: 'GreyNoise & Scanner Intelligence',
-      descriptionEn: 'Distinguishes opportunistic mass internet scanners from verified benign services (RIOT).',
-      descriptionId: 'Membedakan pemindai massal internet dari layanan bisnis resmi terverifikasi (RIOT).',
-      supportedTypes: ['ipv4', 'domain', 'url'],
-      method: 'REST + Failover',
-      failoverChain: 'GreyNoise Community → Local Scanner/Benign Heuristic',
-    },
-    {
-      id: 'ipinfo_bgp',
-      name: 'Multi-Geo & Team Cymru BGP',
-      descriptionEn: 'Geolocation, ASN, ISP, hosting flags, and authoritative BGP CIDR route prefixes.',
-      descriptionId: 'Geolokasi, ASN, ISP, indikator hosting, dan prefix rute BGP CIDR otoritatif.',
-      supportedTypes: ['ipv4', 'ipv6', 'domain', 'url'],
-      method: '3-Provider Chain + DNS',
-      failoverChain: 'IPinfo.io → ip-api.com → RIPE Stat + Cymru DNS',
-    },
-    {
-      id: 'urlscan',
-      name: 'URLScan.io Web Sandbox',
-      descriptionEn: 'Historical web sandbox executions, HTTP server headers, and phishing/malware verdicts.',
-      descriptionId: 'Riwayat eksekusi web sandbox, header server HTTP, dan deteksi phishing/malware.',
-      supportedTypes: ['domain', 'url', 'ipv4', 'sha256'],
-      method: 'REST + Failover',
-      failoverChain: 'URLScan.io Search → Phishing/OTX Synthesis',
-    },
-    {
-      id: 'phishing_intel',
-      name: 'OpenPhish & Phishing.Database',
-      descriptionEn: 'Real-time active credential-harvesting URLs and newly reported phishing domains.',
-      descriptionId: 'Feed real-time URL pencurian kredensial aktif dan domain kampanye phishing terbaru.',
-      supportedTypes: ['url', 'domain'],
-      method: 'Dual RAM Feed',
-      failoverChain: 'OpenPhish + Phishing.Database (Zero Rate Limit)',
-    },
-    {
-      id: 'cymru_mhr',
-      name: 'Team Cymru Malware Hash Registry',
-      descriptionEn: 'Multi-Antivirus engine detection percentage consensus via DNS TXT MHR protocol.',
-      descriptionId: 'Konsensus persentase deteksi multi-Antivirus via protokol DNS Malware Hash Registry.',
-      supportedTypes: ['md5', 'sha1', 'sha256'],
-      method: 'DNS TXT MHR',
-      failoverChain: 'Direct DNS TXT Protocol (Zero API Quota)',
-    },
-    {
-      id: 'circl_nvd',
-      name: 'CIRCL CVE v5.1, NIST NVD & NSRL',
-      descriptionEn: 'CVSS v3.1/v4.0 vulnerability scoring with NIST NVD failover and NSRL known-good file checks.',
-      descriptionId: 'Skor kerentanan CVSS v3.1/v4.0 dengan failover NIST NVD serta cek file sah NSRL.',
-      supportedTypes: ['cve', 'md5', 'sha1', 'sha256'],
-      method: 'Dual-API Failover',
-      failoverChain: 'CIRCL API → NIST NVD v2.0 Official Failover',
-    },
-    {
-      id: 'first_epss',
-      name: 'FIRST.org EPSS Exploit Prediction',
-      descriptionEn: 'Machine-learning 30-day real-world exploitation probability and percentile scoring.',
-      descriptionId: 'Prediksi probabilitas eksploitasi nyata 30 hari ke depan berbasis AI/ML.',
-      supportedTypes: ['cve', 'ipv4', 'domain', 'url'],
-      method: 'Batch REST JSON',
-      failoverChain: 'FIRST.org Batch API + SWR Cache',
-    },
-    {
-      id: 'cisa_kev',
-      name: 'CISA KEV Exploited Catalog',
-      descriptionEn: 'Authoritative CISA catalog of vulnerabilities actively exploited in the wild & ransomware.',
-      descriptionId: 'Katalog resmi CISA untuk kerentanan yang aktif dieksploitasi & kampanye ransomware.',
-      supportedTypes: ['cve', 'ipv4', 'domain', 'url'],
-      method: 'RAM Catalog',
-      failoverChain: 'In-Memory CISA Catalog (Zero Rate Limit)',
-    },
-    {
-      id: 'exploit_poc_intel',
-      name: 'Exploit PoC & Nuclei Tracker',
-      descriptionEn: 'Tracks public GitHub exploit PoCs, ProjectDiscovery Nuclei YAML scanner templates, & Exploit-DB/MSF weaponization.',
-      descriptionId: 'Pelacakan PoC eksploit GitHub publik, template scanner Nuclei, & referensi Exploit-DB/Metasploit.',
-      supportedTypes: ['cve', 'ipv4', 'domain', 'url'],
-      method: '3-Repo Static Mirror',
-      failoverChain: 'PoC-in-GitHub + Nuclei Templates + Trickest CVE',
-    },
-    {
-      id: 'rdap_whois',
-      name: 'RDAP WHOIS & NRD Age Engine',
-      descriptionEn: 'Domain/IP registration intelligence and Newly Registered Domain (<30 days) detection.',
-      descriptionId: 'Intelijen registrasi domain/IP resmi & deteksi domain baru (<30 hari).',
-      supportedTypes: ['ipv4', 'domain', 'url'],
-      method: 'Multi-Registry Chain',
-      failoverChain: 'RDAP.org / ARIN → RIPE Stat WHOIS Failover',
-    },
-    {
-      id: 'dns_tls_ct',
-      name: 'DNS, Safe TLS & 3-Tier CT Logs',
-      descriptionEn: 'DNS resolution, NS/MX infrastructure extraction, and resilient CT subdomain discovery.',
-      descriptionId: 'Resolusi DNS, ekstraksi infrastruktur NS/MX, & penemuan subdomain CT berlapis.',
-      supportedTypes: ['ipv4', 'ipv6', 'domain', 'url'],
-      method: '3-Provider CT Chain',
-      failoverChain: 'crt.sh → CertSpotter API → HackerTarget API',
-    },
-    {
-      id: 'rpki_email_posture',
-      name: 'RPKI BGP ROV & Email/DNS Posture',
-      descriptionEn: 'RIPE Stat RPKI route origin validation (hijack detection), ASN abuse contact, plus SPF/DMARC/DNSSEC/CAA grading.',
-      descriptionId: 'Validasi rute BGP RPKI RIPE Stat (deteksi hijack), kontak abuse ASN, serta audit SPF/DMARC/DNSSEC/CAA.',
-      supportedTypes: ['ipv4', 'domain', 'url'],
-      method: 'RIPE Stat + DoH DNS',
-      failoverChain: 'RIPE Stat RPKI + Google DoH DNSSEC + Live DNS TXT',
-    },
-    {
-      id: 'mitre_attack',
-      name: 'MITRE ATT&CK Enterprise Engine',
-      descriptionEn: 'Maps observed TTPs, risky ports, exploited CVEs, and malware families to Enterprise ATT&CK.',
-      descriptionId: 'Memetakan TTP, port berisiko, CVE tereksploitasi, & keluarga malware ke ATT&CK.',
-      supportedTypes: ['ipv4', 'ipv6', 'domain', 'url', 'md5', 'sha1', 'sha256', 'cve'],
-      method: 'Local Rule Engine',
-      failoverChain: 'Deterministic Local Engine (Zero Rate Limit)',
-    },
-  ];
-}
+export const getProviderCatalog = getStandaloneProviderCatalog;
 
 function getRegistrableDomain(hostname: string): string {
   const parts = hostname.toLowerCase().split('.').filter(Boolean);
@@ -569,128 +357,6 @@ export async function analyzeAlienVaultOtx(
 }
 
 // ============================================================================
-// 3. Spamhaus DROP, FireHOL Level-1 & Toxic Cybercrime CIDRs
-// ============================================================================
-export async function analyzeCybercrimeCidrs(
-  ip: string,
-  lang: Language,
-  pivotedFrom?: string
-): Promise<AnalyzerResult> {
-  const t0 = Date.now();
-  const hits = await lookupCybercrimeCidrs(ip);
-
-  if (hits.length === 0) {
-    return {
-      providerId: 'cybercrime_cidrs',
-      providerName: 'Spamhaus DROP & FireHOL L1 CIDRs',
-      category: 'Reputation & Blocklists',
-      status: 'clean',
-      verdictSummary: tr(
-        lang,
-        'IP does not belong to any hijacked Spamhaus DROP or FireHOL Level-1 cybercrime netblock.',
-        'IP tidak berada dalam subnet kejahatan siber Spamhaus DROP maupun FireHOL Level-1.'
-      ),
-      scoreContribution: 0,
-      latencyMs: Date.now() - t0,
-      cached: true,
-      pivotedFrom,
-      metrics: [{ label: 'CIDR Blocklist Hits', value: 0, highlight: 'success' }],
-      tags: [],
-      links: [{ label: 'Spamhaus DROP', url: 'https://www.spamhaus.org/blocklists/do-not-route-or-peer/' }],
-      highlights: [],
-      raw: { matches: [] },
-    };
-  }
-
-  const sources = Array.from(new Set(hits.map((h) => h.source)));
-  const isSpamhaus = sources.some((s) => s.includes('Spamhaus'));
-
-  return {
-    providerId: 'cybercrime_cidrs',
-    providerName: 'Spamhaus DROP & FireHOL L1 CIDRs',
-    category: 'Reputation & Blocklists',
-    status: 'malicious',
-    verdictSummary: tr(
-      lang,
-      `CRITICAL SUBNET HIT! Allocated inside ${sources.join(' & ')} (${hits[0].cidr}).`,
-      `POSITIF SUBNET BERBAHAYA! Berada dalam blok jaringan ${sources.join(' & ')} (${hits[0].cidr}).`
-    ),
-    scoreContribution: isSpamhaus ? 65 : 48,
-    latencyMs: Date.now() - t0,
-    cached: true,
-    pivotedFrom,
-    metrics: [
-      { label: 'Matched Subnet', value: hits[0].cidr, highlight: 'danger' },
-      { label: 'Feed Authority', value: sources.join(', '), highlight: 'danger' },
-    ],
-    tags: ['cybercrime-netblock', ...(isSpamhaus ? ['spamhaus-drop'] : ['firehol-l1'])],
-    links: [{ label: 'Spamhaus Lookup', url: `https://check.spamhaus.org/listed/?searchterm=${ip}` }],
-    highlights: hits.map((h) => `${h.source}: ${h.cidr}${h.reference ? ` (${h.reference})` : ''}`),
-    raw: { hits },
-  };
-}
-
-// ============================================================================
-// 4. Multi-Feed Attacker Consensus (Blocklist.de + IPsum + GreenSnow + CINS + Proofpoint ET)
-// ============================================================================
-export async function analyzeAttackerFeeds(
-  ip: string,
-  lang: Language,
-  pivotedFrom?: string
-): Promise<AnalyzerResult> {
-  const t0 = Date.now();
-  const hit = await lookupAttackerIpFeeds(ip);
-
-  if (!hit) {
-    return {
-      providerId: 'attacker_feeds',
-      providerName: 'Blocklist.de, IPsum 30+, GreenSnow & ET',
-      category: 'Reputation & Blocklists',
-      status: 'clean',
-      verdictSummary: tr(
-        lang,
-        'Clean across 60,000+ active attacker IPs (Blocklist.de, IPsum 30+, GreenSnow, CINS Army, Proofpoint ET).',
-        'Bersih pada indeks 60.000+ IP penyerang aktif (Blocklist.de, IPsum 30+, GreenSnow, CINS, Proofpoint ET).'
-      ),
-      scoreContribution: 0,
-      latencyMs: Date.now() - t0,
-      cached: true,
-      pivotedFrom,
-      metrics: [{ label: 'Threat Feed Hits', value: '0 / 5 Feeds', highlight: 'success' }],
-      tags: [],
-      links: [{ label: 'Blocklist.de', url: `https://www.blocklist.de/en/view.html?ip=${ip}` }],
-      highlights: [],
-      raw: { matched: false },
-    };
-  }
-
-  const pts = Math.min(58, 26 + (hit.sources.length - 1) * 10 + hit.ipsumWeight * 3);
-  return {
-    providerId: 'attacker_feeds',
-    providerName: 'Blocklist.de, IPsum 30+, GreenSnow & ET',
-    category: 'Reputation & Blocklists',
-    status: 'malicious',
-    verdictSummary: tr(
-      lang,
-      `CONFIRMED ATTACKER IP! Flagged by ${hit.sources.join(', ')}.`,
-      `TERKONFIRMASI IP PENYERANG! Tercatat di ${hit.sources.join(', ')}.`
-    ),
-    scoreContribution: pts,
-    latencyMs: Date.now() - t0,
-    cached: true,
-    pivotedFrom,
-    metrics: [
-      { label: 'Corroborating Feeds', value: hit.sources.length, highlight: 'danger' },
-      { label: 'Threat Weight', value: hit.ipsumWeight, highlight: 'danger' },
-    ],
-    tags: ['active-attacker', 'bruteforce', 'scanner'],
-    links: [{ label: 'Blocklist.de Report', url: `https://www.blocklist.de/en/view.html?ip=${ip}` }],
-    highlights: hit.sources.map((s) => `Corroborated by: ${s}`),
-    raw: { ...hit },
-  };
-}
-
-// ============================================================================
 // 5. Tor Exit Node & Proxy/Hosting Telemetry
 // ============================================================================
 export async function analyzeTorAndAnonymizer(
@@ -721,8 +387,8 @@ export async function analyzeTorAndAnonymizer(
   }
 
   return {
-    providerId: 'tor_anonymizer',
-    providerName: 'Tor Exit & Proxy/Hosting Telemetry',
+    providerId: 'tor_project',
+    providerName: 'Tor Project Exit Directory',
     category: 'Exposure & Infrastructure',
     status,
     verdictSummary: isTor
@@ -788,12 +454,16 @@ async function queryTeamCymruBgp(ip: string) {
   return null;
 }
 
-export async function analyzeIpInfoBgp(
+export async function analyzeIpGeoAndBgpSplit(
   ip: string,
   lang: Language,
   forceRefresh = false,
   pivotedFrom?: string
-): Promise<AnalyzerResult> {
+): Promise<{
+  ipGeoRes: AnalyzerResult;
+  cymruBgpRes: AnalyzerResult;
+  raw: Record<string, unknown>;
+}> {
   const t0 = Date.now();
   const bgpPromise = queryTeamCymruBgp(ip);
 
@@ -890,34 +560,58 @@ export async function analyzeIpInfoBgp(
   const country = geo.country || bgp?.country;
   const locStr = [geo.city, geo.region, country].filter(Boolean).join(', ');
   const asnLabel = geo.org || bgp?.asn || 'Autonomous System';
+  const dt = Date.now() - t0;
 
-  return {
-    providerId: 'ipinfo_bgp',
-    providerName: 'Multi-Geo & Team Cymru BGP',
+  const ipGeoRes: AnalyzerResult = {
+    providerId: 'ip_geo',
+    providerName: 'IP Geolocation & ISP',
     category: 'Exposure & Infrastructure',
     status: 'info',
-    verdictSummary: `${asnLabel} — ${locStr || 'Global'}${
-      bgp?.bgpPrefix ? ` • BGP ${bgp.bgpPrefix}` : ''
-    }`,
+    verdictSummary: `${asnLabel} — ${locStr || 'Global'}${geo.hosting ? ' (Datacenter/Hosting)' : ''}`,
+    moduleScore: 0,
     scoreContribution: 0,
-    latencyMs: Date.now() - t0,
+    latencyMs: dt,
     cached,
     failoverSource: providerUsed,
     pivotedFrom,
     metrics: [
       { label: 'Location', value: locStr || '—', highlight: 'info' },
       { label: 'ASN / Org', value: asnLabel, highlight: 'info' },
-      { label: 'BGP Route Prefix', value: bgp?.bgpPrefix || '—' },
-      { label: 'RIR / Network', value: geo.anycast ? 'Anycast' : bgp?.rir || (geo.hosting ? 'Hosting' : 'ISP') },
+      { label: 'Network Type', value: geo.anycast ? 'Anycast' : geo.hosting ? 'Hosting' : 'ISP' },
+      { label: 'Proxy / VPN', value: geo.proxy ? 'YES' : 'NO', highlight: geo.proxy ? 'warning' : 'neutral' },
     ],
     tags: [...(geo.anycast ? ['anycast'] : []), ...(geo.hosting ? ['hosting'] : [])],
-    links: [{ label: 'BGP/ASN Info', url: `https://ipinfo.io/${ip}` }],
-    highlights: [
-      ...(bgp?.bgpPrefix ? [`BGP Prefix: ${bgp.bgpPrefix} (${bgp.rir || ''})`] : []),
-      ...(geo.hostname ? [`Reverse Host: ${geo.hostname}`] : []),
-    ],
-    raw: { ...geo, country, bgp },
+    links: [{ label: 'IPinfo.io', url: `https://ipinfo.io/${ip}` }],
+    highlights: geo.hostname ? [`Reverse Host: ${geo.hostname}`] : [],
+    raw: { ...geo, country },
   };
+
+  const cymruBgpRes: AnalyzerResult = {
+    providerId: 'cymru_bgp',
+    providerName: 'Team Cymru BGP ASN',
+    category: 'Exposure & Infrastructure',
+    status: 'info',
+    verdictSummary: bgp?.bgpPrefix
+      ? `Authoritative BGP Route ${bgp.bgpPrefix} originated by ${bgp.asn || 'ASN'} (${bgp.rir || 'RIR'}).`
+      : tr(lang, 'No Team Cymru BGP origin route returned for this IP.', 'Tidak ada rute BGP Team Cymru untuk IP ini.'),
+    moduleScore: 0,
+    scoreContribution: 0,
+    latencyMs: dt,
+    cached: false,
+    failoverSource: 'origin.asn.cymru.com DNS',
+    pivotedFrom,
+    metrics: [
+      { label: 'Origin ASN', value: bgp?.asn || geo.asn || '—', highlight: 'info' },
+      { label: 'BGP CIDR Prefix', value: bgp?.bgpPrefix || '—', highlight: 'info' },
+      { label: 'Registry RIR', value: bgp?.rir || '—' },
+    ],
+    tags: [],
+    links: [{ label: 'Team Cymru IP-to-ASN', url: 'https://www.team-cymru.com/ip-asn-mapping' }],
+    highlights: bgp?.bgpPrefix ? [`Route: ${bgp.bgpPrefix} (${bgp.asn || ''})`] : [],
+    raw: (bgp || null) as Record<string, unknown> | null,
+  };
+
+  return { ipGeoRes, cymruBgpRes, raw: { ...geo, country, bgp } };
 }
 
 // ============================================================================
@@ -1144,282 +838,6 @@ export async function analyzeUrlScan(
 }
 
 // ============================================================================
-// 9. Real-Time Multi-DNSBL & Domain SURBL Matrix
-// ============================================================================
-const DNSBL_ZONES = [
-  { name: 'DroneBL (Botnet/C2)', zone: 'dnsbl.dronebl.org', weight: 30 },
-  { name: 'Barracuda (BRBL)', zone: 'b.barracudacentral.org', weight: 22 },
-  { name: 'SpamCop Blocklist', zone: 'bl.spamcop.net', weight: 18 },
-  { name: 'SORBS Threat DNSBL', zone: 'dnsbl.sorbs.net', weight: 15 },
-];
-
-export async function analyzeDnsblMatrix(
-  ip: string | null,
-  domainHost: string | undefined,
-  lang: Language,
-  forceRefresh = false,
-  pivotedFrom?: string
-): Promise<AnalyzerResult> {
-  const t0 = Date.now();
-  if (!ip && !domainHost) {
-    return {
-      providerId: 'dnsbl_matrix',
-      providerName: 'Multi-DNSBL & Domain URI Matrix',
-      category: 'Reputation & Blocklists',
-      status: 'not_applicable',
-      verdictSummary: tr(lang, 'Applicable to IPv4, Domain, and URL.', 'Berlaku untuk IPv4, Domain, dan URL.'),
-      scoreContribution: 0,
-      latencyMs: 0,
-      cached: false,
-      metrics: [],
-      tags: [],
-      links: [],
-      highlights: [],
-      raw: null,
-    };
-  }
-
-  const key = `dnsbl:${ip || ''}:${domainHost || ''}`;
-  const { data: hits, cached } = await executeWithResilience(key, {
-    forceRefresh,
-    ttlMs: 20 * 60 * 1000,
-    providers: [
-      {
-        name: 'Distributed DNSBL',
-        run: async () => {
-          const matched: { name: string; code: string; weight: number }[] = [];
-          const tasks: Promise<void>[] = [];
-
-          if (ip && /^\d+\.\d+\.\d+\.\d+$/.test(ip)) {
-            const rev = ip.split('.').reverse().join('.');
-            for (const z of DNSBL_ZONES) {
-              tasks.push(
-                Promise.race([
-                  dns.resolve4(`${rev}.${z.zone}`),
-                  new Promise<string[]>((_, rej) => setTimeout(() => rej(new Error('t')), 2200)),
-                ])
-                  .then((addrs) => {
-                    const hit = addrs.find((a) => a.startsWith('127.0.0.'));
-                    if (hit) matched.push({ name: z.name, code: hit, weight: z.weight });
-                  })
-                  .catch(() => {})
-              );
-            }
-          }
-
-          if (domainHost && !/^\d+\.\d+\.\d+\.\d+$/.test(domainHost)) {
-            const regDom = getRegistrableDomain(domainHost);
-            tasks.push(
-              Promise.race([
-                dns.resolve4(`${regDom}.multi.surbl.org`),
-                new Promise<string[]>((_, rej) => setTimeout(() => rej(new Error('t')), 2200)),
-              ])
-                .then((addrs) => {
-                  const hit = addrs.find((a) => a.startsWith('127.0.0.') && a !== '127.0.0.1');
-                  if (hit) matched.push({ name: 'SURBL Malicious URI', code: hit, weight: 32 });
-                })
-                .catch(() => {})
-            );
-          }
-
-          await Promise.all(tasks);
-          return matched;
-        },
-      },
-    ],
-    fallbackValue: [],
-  });
-
-  if (hits.length === 0) {
-    return {
-      providerId: 'dnsbl_matrix',
-      providerName: 'Multi-DNSBL & Domain URI Matrix',
-      category: 'Reputation & Blocklists',
-      status: 'clean',
-      verdictSummary: tr(
-        lang,
-        '0 real-time DNSBL/URI blocklists flagged abuse (DroneBL, Barracuda, SpamCop, SORBS, SURBL clean).',
-        '0 daftar DNSBL/URI real-time menandai penyalahgunaan (DroneBL, Barracuda, SpamCop, SORBS, SURBL bersih).'
-      ),
-      scoreContribution: 0,
-      latencyMs: Date.now() - t0,
-      cached,
-      pivotedFrom,
-      metrics: [{ label: 'DNSBL Hits', value: '0 / 5 Zones', highlight: 'success' }],
-      tags: [],
-      links: ip ? [{ label: 'DroneBL', url: `https://dronebl.org/lookup?ip=${ip}` }] : [],
-      highlights: [],
-      raw: { hits: [] },
-    };
-  }
-
-  const totalPts = Math.min(55, hits.reduce((s, h) => s + h.weight, 0));
-  return {
-    providerId: 'dnsbl_matrix',
-    providerName: 'Multi-DNSBL & Domain URI Matrix',
-    category: 'Reputation & Blocklists',
-    status: 'malicious',
-    verdictSummary: tr(
-      lang,
-      `LISTED on ${hits.length} real-time DNSBL(s): ${hits.map((h) => h.name).join(', ')}.`,
-      `TERDAFTAR pada ${hits.length} DNSBL real-time: ${hits.map((h) => h.name).join(', ')}.`
-    ),
-    scoreContribution: totalPts,
-    latencyMs: Date.now() - t0,
-    cached,
-    pivotedFrom,
-    metrics: [
-      { label: 'DNSBL Hits', value: hits.length, highlight: 'danger' },
-      { label: 'Primary Zone', value: hits[0].name, highlight: 'danger' },
-    ],
-    tags: ['dnsbl-listed', 'abuse-reputation'],
-    links: ip ? [{ label: 'DroneBL', url: `https://dronebl.org/lookup?ip=${ip}` }] : [],
-    highlights: hits.map((h) => `${h.name} (${h.code})`),
-    raw: { hits },
-  };
-}
-
-// ============================================================================
-// 10. Phishing Intelligence (OpenPhish + Phishing.Database)
-// ============================================================================
-export async function analyzePhishingIntel(
-  ioc: string,
-  iocType: IOCType,
-  lang: Language,
-  extractedHost?: string
-): Promise<AnalyzerResult> {
-  const t0 = Date.now();
-  if (iocType !== 'url' && iocType !== 'domain') {
-    return {
-      providerId: 'phishing_intel',
-      providerName: 'OpenPhish & Phishing.Database',
-      category: 'Malware, Phishing & C2',
-      status: 'not_applicable',
-      verdictSummary: tr(lang, 'Applicable to URL & Domain artifacts.', 'Berlaku untuk artefak URL & Domain.'),
-      scoreContribution: 0,
-      latencyMs: 0,
-      cached: false,
-      metrics: [],
-      tags: [],
-      links: [],
-      highlights: [],
-      raw: null,
-    };
-  }
-
-  const res = await lookupPhishingFeeds(ioc, extractedHost);
-  if (!res.exactUrlMatch && res.urls.length === 0 && res.sources.length === 0) {
-    return {
-      providerId: 'phishing_intel',
-      providerName: 'OpenPhish & Phishing.Database',
-      category: 'Malware, Phishing & C2',
-      status: 'clean',
-      verdictSummary: tr(
-        lang,
-        'Not listed in OpenPhish or Phishing.Database active credential-harvesting feeds.',
-        'Tidak terdaftar pada feed phishing aktif OpenPhish maupun Phishing.Database.'
-      ),
-      scoreContribution: 0,
-      latencyMs: Date.now() - t0,
-      cached: true,
-      metrics: [{ label: 'Active Phishing Hits', value: 0, highlight: 'success' }],
-      tags: [],
-      links: [{ label: 'OpenPhish', url: 'https://openphish.com/' }],
-      highlights: [],
-      raw: { matched: false },
-    };
-  }
-
-  return {
-    providerId: 'phishing_intel',
-    providerName: 'OpenPhish & Phishing.Database',
-    category: 'Malware, Phishing & C2',
-    status: 'malicious',
-    verdictSummary: tr(
-      lang,
-      `ACTIVE PHISHING DETECTED by ${res.sources.join(' & ')} (${res.urls.length || 1} URLs)!`,
-      `TERKONFIRMASI PHISHING AKTIF oleh ${res.sources.join(' & ')} (${res.urls.length || 1} URL)!`
-    ),
-    scoreContribution: res.exactUrlMatch ? 72 : 55,
-    latencyMs: Date.now() - t0,
-    cached: true,
-    metrics: [
-      { label: 'Feed Match', value: res.sources.join(', '), highlight: 'danger' },
-      { label: 'Phishing URLs', value: res.urls.length || 1, highlight: 'danger' },
-    ],
-    tags: ['phishing', 'credential-theft'],
-    links: [{ label: 'OpenPhish', url: 'https://openphish.com/' }],
-    highlights: res.urls.slice(0, 3),
-    raw: res as unknown as Record<string, unknown>,
-  };
-}
-
-// ============================================================================
-// 11. Botnet C2 (abuse.ch Feodo Tracker + SSLBL)
-// ============================================================================
-export async function analyzeBotnetC2(
-  ip: string,
-  lang: Language,
-  pivotedFrom?: string
-): Promise<AnalyzerResult> {
-  const t0 = Date.now();
-  const { feodoMatches, inSslbl } = await lookupBotnetC2(ip);
-
-  if (feodoMatches.length === 0 && !inSslbl) {
-    return {
-      providerId: 'botnet_c2',
-      providerName: 'abuse.ch Feodo C2 & SSLBL',
-      category: 'Malware, Phishing & C2',
-      status: 'clean',
-      verdictSummary: tr(
-        lang,
-        'Clean across abuse.ch Feodo Botnet C2 and SSLBL malicious TLS registries.',
-        'Bersih pada registri Botnet C2 Feodo Tracker maupun SSLBL abuse.ch.'
-      ),
-      scoreContribution: 0,
-      latencyMs: Date.now() - t0,
-      cached: true,
-      pivotedFrom,
-      metrics: [{ label: 'Botnet C2 Hits', value: 0, highlight: 'success' }],
-      tags: [],
-      links: [{ label: 'Feodo Tracker', url: `https://feodotracker.abuse.ch/browse/host/${ip}/` }],
-      highlights: [],
-      raw: { feodoMatches: [], inSslbl: false },
-    };
-  }
-
-  const onlineCount = feodoMatches.filter((m) => m.status === 'online').length;
-  const families = Array.from(new Set(feodoMatches.map((m) => m.malware).filter(Boolean)));
-  if (inSslbl && families.length === 0) families.push('SSLBL Botnet C2');
-  const ports = Array.from(new Set(feodoMatches.map((m) => m.port)));
-
-  return {
-    providerId: 'botnet_c2',
-    providerName: 'abuse.ch Feodo C2 & SSLBL',
-    category: 'Malware, Phishing & C2',
-    status: 'malicious',
-    verdictSummary: tr(
-      lang,
-      `CONFIRMED BOTNET C2! Malware: ${families.join(', ')} (${onlineCount > 0 ? 'ACTIVE ONLINE' : 'historical/SSLBL'}).`,
-      `TERKONFIRMASI BOTNET C2! Malware: ${families.join(', ')} (${onlineCount > 0 ? 'ONLINE AKTIF' : 'historis/SSLBL'}).`
-    ),
-    scoreContribution: onlineCount > 0 ? 72 : 55,
-    latencyMs: Date.now() - t0,
-    cached: true,
-    pivotedFrom,
-    metrics: [
-      { label: 'Malware Family', value: families.join(', '), highlight: 'danger' },
-      { label: 'C2 Status', value: onlineCount > 0 ? 'ONLINE' : 'LISTED', highlight: 'danger' },
-      { label: 'C2 Ports', value: ports.length ? ports.join(', ') : '443/TLS' },
-    ],
-    tags: ['botnet-c2', 'c2', ...families.map((f) => f.toLowerCase())],
-    links: [{ label: 'Feodo Report', url: `https://feodotracker.abuse.ch/browse/host/${ip}/` }],
-    highlights: feodoMatches.slice(0, 3).map((m) => `${m.malware} TCP/${m.port} (${m.status})`),
-    raw: { feodoMatches, inSslbl, malwareFamilies: families },
-  };
-}
-
-// ============================================================================
 // 12. Team Cymru Malware Hash Registry (DNS TXT Multi-AV Consensus)
 // ============================================================================
 export async function analyzeTeamCymruMhr(
@@ -1529,30 +947,25 @@ export async function analyzeTeamCymruMhr(
 // ============================================================================
 // 13. CIRCL CVE v5.1 + NIST NVD v2.0 Failover & NIST NSRL Hashlookup
 // ============================================================================
-export async function analyzeCirclAndNvd(
+export async function analyzeCirclCveAndNsrlSplit(
   ioc: string,
   iocType: IOCType,
   lang: Language,
   forceRefresh = false
-): Promise<AnalyzerResult> {
+): Promise<{ circlCveRes: AnalyzerResult; circlNsrlRes: AnalyzerResult }> {
   const t0 = Date.now();
-  if (!['cve', 'md5', 'sha1', 'sha256'].includes(iocType)) {
-    return {
-      providerId: 'circl_nvd',
-      providerName: 'CIRCL CVE v5.1, NIST NVD & NSRL',
-      category: 'Vulnerability & ATT&CK',
-      status: 'not_applicable',
-      verdictSummary: tr(lang, 'Applicable to CVEs and File Hashes.', 'Berlaku untuk CVE dan File Hash.'),
-      scoreContribution: 0,
-      latencyMs: 0,
-      cached: false,
-      metrics: [],
-      tags: [],
-      links: [],
-      highlights: [],
-      raw: null,
-    };
-  }
+  const cveNa = makeStandaloneNA(
+    'circl_nvd_cve',
+    'CIRCL CVE / NIST NVD',
+    'Vulnerability & ATT&CK',
+    tr(lang, 'Applicable to CVE indicators.', 'Berlaku untuk indikator CVE.')
+  );
+  const nsrlNa = makeStandaloneNA(
+    'circl_nsrl',
+    'CIRCL Hashlookup (NIST NSRL)',
+    'Malware, Phishing & C2',
+    tr(lang, 'Applicable to File Hashes (MD5/SHA1/SHA256).', 'Berlaku untuk File Hash (MD5/SHA1/SHA256).')
+  );
 
   if (iocType === 'cve') {
     const { data, cached, providerUsed } = await executeWithResilience<{
@@ -1564,7 +977,6 @@ export async function analyzeCirclAndNvd(
       forceRefresh,
       ttlMs: 6 * 60 * 60 * 1000,
       providers: [
-        // Primary: CIRCL CVE v5.1
         {
           name: 'CIRCL CVE v5.1',
           run: async () => {
@@ -1592,7 +1004,6 @@ export async function analyzeCirclAndNvd(
             return { cvssScore, severity, description: desc };
           },
         },
-        // Failover: NIST NVD API v2.0
         {
           name: 'NIST NVD v2.0 Failover',
           run: async () => {
@@ -1626,48 +1037,59 @@ export async function analyzeCirclAndNvd(
 
     if (data.notFound) {
       return {
-        providerId: 'circl_nvd',
-        providerName: 'CIRCL CVE v5.1, NIST NVD & NSRL',
-        category: 'Vulnerability & ATT&CK',
-        status: 'not_found',
-        verdictSummary: tr(lang, 'CVE record not yet published in CIRCL/NVD.', 'Data CVE belum dipublikasikan di CIRCL/NVD.'),
-        scoreContribution: 0,
-        latencyMs: Date.now() - t0,
-        cached,
-        metrics: [],
-        tags: [],
-        links: [{ label: 'NVD NIST', url: `https://nvd.nist.gov/vuln/detail/${ioc}` }],
-        highlights: [],
-        raw: null,
+        circlNsrlRes: nsrlNa,
+        circlCveRes: {
+          providerId: 'circl_nvd_cve',
+          providerName: 'CIRCL CVE / NIST NVD',
+          category: 'Vulnerability & ATT&CK',
+          status: 'not_found',
+          verdictSummary: tr(lang, 'CVE record not yet published in CIRCL/NVD.', 'Data CVE belum dipublikasikan di CIRCL/NVD.'),
+          moduleScore: 0,
+          scoreContribution: 0,
+          latencyMs: Date.now() - t0,
+          cached,
+          metrics: [],
+          tags: [],
+          links: [{ label: 'NVD NIST', url: `https://nvd.nist.gov/vuln/detail/${ioc}` }],
+          highlights: [],
+          raw: null,
+        },
       };
     }
 
     const pts = data.cvssScore !== null ? (data.cvssScore >= 9 ? 42 : data.cvssScore >= 7 ? 28 : 15) : 15;
     return {
-      providerId: 'circl_nvd',
-      providerName: 'CIRCL CVE v5.1, NIST NVD & NSRL',
-      category: 'Vulnerability & ATT&CK',
-      status: data.cvssScore && data.cvssScore >= 7 ? 'malicious' : 'suspicious',
-      verdictSummary: `CVSS ${data.cvssScore ?? 'N/A'} (${data.severity}) — ${data.description.slice(0, 150)}...`,
-      scoreContribution: pts,
-      latencyMs: Date.now() - t0,
-      cached,
-      failoverSource: providerUsed,
-      metrics: [
-        { label: 'CVSS Score', value: data.cvssScore ?? 'N/A', highlight: data.cvssScore && data.cvssScore >= 9 ? 'danger' : 'warning' },
-        { label: 'Severity', value: data.severity, highlight: data.severity === 'CRITICAL' || data.severity === 'HIGH' ? 'danger' : 'warning' },
-      ],
-      tags: [`cvss:${data.severity.toLowerCase()}`],
-      links: [
-        { label: 'NVD NIST', url: `https://nvd.nist.gov/vuln/detail/${ioc}` },
-        { label: 'CVE.org', url: `https://www.cve.org/CVERecord?id=${ioc}` },
-      ],
-      highlights: [data.description.slice(0, 260)],
-      raw: data as unknown as Record<string, unknown>,
+      circlNsrlRes: nsrlNa,
+      circlCveRes: {
+        providerId: 'circl_nvd_cve',
+        providerName: 'CIRCL CVE / NIST NVD',
+        category: 'Vulnerability & ATT&CK',
+        status: data.cvssScore && data.cvssScore >= 7 ? 'malicious' : 'suspicious',
+        verdictSummary: `CVSS ${data.cvssScore ?? 'N/A'} (${data.severity}) — ${data.description.slice(0, 150)}...`,
+        moduleScore: data.cvssScore ? Math.min(100, Math.round(data.cvssScore * 10)) : 50,
+        scoreContribution: pts,
+        latencyMs: Date.now() - t0,
+        cached,
+        failoverSource: providerUsed,
+        metrics: [
+          { label: 'CVSS Score', value: data.cvssScore ?? 'N/A', highlight: data.cvssScore && data.cvssScore >= 9 ? 'danger' : 'warning' },
+          { label: 'Severity', value: data.severity, highlight: data.severity === 'CRITICAL' || data.severity === 'HIGH' ? 'danger' : 'warning' },
+        ],
+        tags: [`cvss:${data.severity.toLowerCase()}`],
+        links: [
+          { label: 'NVD NIST', url: `https://nvd.nist.gov/vuln/detail/${ioc}` },
+          { label: 'CVE.org', url: `https://www.cve.org/CVERecord?id=${ioc}` },
+        ],
+        highlights: [data.description.slice(0, 260)],
+        raw: data as unknown as Record<string, unknown>,
+      },
     };
   }
 
-  // Hashlookup NSRL
+  if (!['md5', 'sha1', 'sha256'].includes(iocType)) {
+    return { circlCveRes: cveNa, circlNsrlRes: nsrlNa };
+  }
+
   const { data, cached, providerUsed } = await executeWithResilience<Record<string, unknown>>(
     `nsrl:${iocType}:${ioc}`,
     {
@@ -1693,24 +1115,28 @@ export async function analyzeCirclAndNvd(
 
   if (data.notFound) {
     return {
-      providerId: 'circl_nvd',
-      providerName: 'CIRCL CVE v5.1, NIST NVD & NSRL',
-      category: 'Reputation & Blocklists',
-      status: 'info',
-      verdictSummary: tr(
-        lang,
-        'Hash is not present in the NIST NSRL known-legitimate software catalog.',
-        'Hash tidak terdapat dalam katalog software sah standar NIST NSRL.'
-      ),
-      scoreContribution: 0,
-      latencyMs: Date.now() - t0,
-      cached,
-      failoverSource: providerUsed,
-      metrics: [{ label: 'NSRL Catalog', value: 'Unlisted' }],
-      tags: [],
-      links: [],
-      highlights: [],
-      raw: null,
+      circlCveRes: cveNa,
+      circlNsrlRes: {
+        providerId: 'circl_nsrl',
+        providerName: 'CIRCL Hashlookup (NIST NSRL)',
+        category: 'Malware, Phishing & C2',
+        status: 'info',
+        verdictSummary: tr(
+          lang,
+          'Hash is not present in the NIST NSRL known-legitimate software catalog.',
+          'Hash tidak terdapat dalam katalog software sah standar NIST NSRL.'
+        ),
+        moduleScore: 0,
+        scoreContribution: 0,
+        latencyMs: Date.now() - t0,
+        cached,
+        failoverSource: providerUsed,
+        metrics: [{ label: 'NSRL Catalog', value: 'Unlisted' }],
+        tags: [],
+        links: [{ label: 'CIRCL Hashlookup', url: 'https://hashlookup.circl.lu/' }],
+        highlights: [],
+        raw: null,
+      },
     };
   }
 
@@ -1720,47 +1146,55 @@ export async function analyzeCirclAndNvd(
 
   if (knownMalicious) {
     return {
-      providerId: 'circl_nvd',
-      providerName: 'CIRCL CVE v5.1, NIST NVD & NSRL',
-      category: 'Malware, Phishing & C2',
-      status: 'malicious',
-      verdictSummary: tr(
-        lang,
-        `Flagged KnownMalicious by CIRCL (${knownMalicious})!`,
-        `Ditandai KnownMalicious oleh CIRCL (${knownMalicious})!`
-      ),
-      scoreContribution: 55,
-      latencyMs: Date.now() - t0,
-      cached,
-      metrics: [
-        { label: 'KnownMalicious', value: knownMalicious, highlight: 'danger' },
-        { label: 'File Name', value: fileName },
-      ],
-      tags: ['known-malicious-hash'],
-      links: [],
-      highlights: [],
-      raw: { ...data, md5: md5Cross },
+      circlCveRes: cveNa,
+      circlNsrlRes: {
+        providerId: 'circl_nsrl',
+        providerName: 'CIRCL Hashlookup (NIST NSRL)',
+        category: 'Malware, Phishing & C2',
+        status: 'malicious',
+        verdictSummary: tr(
+          lang,
+          `Flagged KnownMalicious by CIRCL (${knownMalicious})!`,
+          `Ditandai KnownMalicious oleh CIRCL (${knownMalicious})!`
+        ),
+        moduleScore: 94,
+        scoreContribution: 55,
+        latencyMs: Date.now() - t0,
+        cached,
+        metrics: [
+          { label: 'KnownMalicious', value: knownMalicious, highlight: 'danger' },
+          { label: 'File Name', value: fileName },
+        ],
+        tags: ['known-malicious-hash'],
+        links: [{ label: 'CIRCL Hashlookup', url: 'https://hashlookup.circl.lu/' }],
+        highlights: [],
+        raw: { ...data, md5: md5Cross },
+      },
     };
   }
 
   return {
-    providerId: 'circl_nvd',
-    providerName: 'CIRCL CVE v5.1, NIST NVD & NSRL',
-    category: 'Reputation & Blocklists',
-    status: 'benign',
-    verdictSummary: tr(
-      lang,
-      `Verified in NIST NSRL Known-Good Software catalog (${fileName}).`,
-      `Terverifikasi pada katalog software sah NIST NSRL (${fileName}).`
-    ),
-    scoreContribution: -35,
-    latencyMs: Date.now() - t0,
-    cached,
-    metrics: [{ label: 'Legitimate Binary', value: fileName, highlight: 'success' }],
-    tags: ['nsrl-known-good'],
-    links: [],
-    highlights: [],
-    raw: { ...data, md5: md5Cross },
+    circlCveRes: cveNa,
+    circlNsrlRes: {
+      providerId: 'circl_nsrl',
+      providerName: 'CIRCL Hashlookup (NIST NSRL)',
+      category: 'Malware, Phishing & C2',
+      status: 'benign',
+      verdictSummary: tr(
+        lang,
+        `Verified in NIST NSRL Known-Good Software catalog (${fileName}).`,
+        `Terverifikasi pada katalog software sah NIST NSRL (${fileName}).`
+      ),
+      moduleScore: 0,
+      scoreContribution: -35,
+      latencyMs: Date.now() - t0,
+      cached,
+      metrics: [{ label: 'Legitimate Binary', value: fileName, highlight: 'success' }],
+      tags: ['nsrl-known-good'],
+      links: [{ label: 'CIRCL Hashlookup', url: 'https://hashlookup.circl.lu/' }],
+      highlights: [],
+      raw: { ...data, md5: md5Cross },
+    },
   };
 }
 
@@ -2065,8 +1499,8 @@ export async function analyzeDnsTlsCt(
   if (!['ipv4', 'ipv6', 'domain', 'url'].includes(iocType)) {
     return {
       result: {
-        providerId: 'dns_tls_ct',
-        providerName: 'DNS, Safe TLS & 3-Tier CT Logs',
+        providerId: 'ct_dns',
+        providerName: 'DNS & crt.sh CT Logs',
         category: 'Exposure & Infrastructure',
         status: 'not_applicable',
         verdictSummary: tr(lang, 'Not applicable for this artifact type.', 'Tidak berlaku untuk tipe artefak ini.'),
@@ -2098,8 +1532,8 @@ export async function analyzeDnsTlsCt(
     }
     return {
       result: {
-        providerId: 'dns_tls_ct',
-        providerName: 'DNS, Safe TLS & 3-Tier CT Logs',
+        providerId: 'ct_dns',
+        providerName: 'DNS & crt.sh CT Logs',
         category: 'Exposure & Infrastructure',
         status: 'info',
         verdictSummary:
@@ -2129,8 +1563,8 @@ export async function analyzeDnsTlsCt(
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
     return {
       result: {
-        providerId: 'dns_tls_ct',
-        providerName: 'DNS, Safe TLS & 3-Tier CT Logs',
+        providerId: 'ct_dns',
+        providerName: 'DNS & crt.sh CT Logs',
         category: 'Exposure & Infrastructure',
         status: 'suspicious',
         verdictSummary: tr(
@@ -2177,8 +1611,8 @@ export async function analyzeDnsTlsCt(
 
   return {
     result: {
-      providerId: 'dns_tls_ct',
-      providerName: 'DNS, Safe TLS & 3-Tier CT Logs',
+      providerId: 'ct_dns',
+      providerName: 'DNS & crt.sh CT Logs',
       category: 'Exposure & Infrastructure',
       status: 'info',
       verdictSummary:
@@ -2220,445 +1654,3 @@ export async function analyzeDnsTlsCt(
   };
 }
 
-// ============================================================================
-// 17. AbuseIPDB S100 + StopForumSpam + SANS ISC DShield Abuse Intelligence
-// ============================================================================
-export async function analyzeAbuseIpDb(
-  ip: string,
-  lang: Language,
-  forceRefresh = false,
-  pivotedFrom?: string
-): Promise<AnalyzerResult> {
-  const t0 = Date.now();
-
-  // 100% Keyless Abuse Scoring: AbuseIPDB S100 Verified (1d+7d) + StopForumSpam Live API + SANS ISC DShield API
-  const [s100, sfsRes, dshieldRes] = await Promise.all([
-    lookupAbuseIpDbS100(ip),
-    executeWithResilience<{
-      appears?: number;
-      frequency?: number;
-      confidence?: number;
-      lastseen?: string;
-    }>(`sfs:${ip}`, {
-      forceRefresh,
-      ttlMs: 30 * 60 * 1000,
-      providers: [
-        {
-          name: 'StopForumSpam API',
-          run: async () => {
-            const j = await shieldedFetchJson<{
-              ip?: { appears?: number; frequency?: number; confidence?: number; lastseen?: string };
-            }>(`https://api.stopforumspam.org/api?ip=${encodeURIComponent(ip)}&json`, {
-              headers: { 'User-Agent': USER_AGENT },
-              timeoutMs: 3800,
-            });
-            return j.ip || {};
-          },
-        },
-      ],
-      fallbackValue: {},
-    }),
-    executeWithResilience<{
-      attacks?: number | null;
-      count?: number | null;
-      maxrisk?: number | null;
-      asabusecontact?: string | null;
-    }>(`dshield:${ip}`, {
-      forceRefresh,
-      ttlMs: 30 * 60 * 1000,
-      providers: [
-        {
-          name: 'SANS ISC DShield',
-          run: async () => {
-            const j = await shieldedFetchJson<{
-              ip?: {
-                attacks?: number | null;
-                count?: number | null;
-                maxrisk?: number | null;
-                asabusecontact?: string | null;
-              };
-            }>(`https://isc.sans.edu/api/ip/${encodeURIComponent(ip)}?json`, {
-              headers: { 'User-Agent': USER_AGENT },
-              timeoutMs: 3800,
-            });
-            return j.ip || {};
-          },
-        },
-      ],
-      fallbackValue: {},
-    }),
-  ]);
-
-  const sfs = sfsRes.data;
-  const dshield = dshieldRes.data;
-  const sfsConfidence = Math.round(Number(sfs.confidence || 0));
-  const sfsReports = Number(sfs.frequency || 0);
-  const dshieldAttacks = Number(dshield.attacks || 0);
-  const dshieldRisk = Number(dshield.maxrisk || 0);
-
-  let abuseConfidence = 0;
-  if (s100.listed) {
-    abuseConfidence = 100;
-  } else {
-    const dshieldEst =
-      dshieldAttacks > 0
-        ? Math.min(95, 40 + Math.round(Math.log10(dshieldAttacks + 1) * 20))
-        : dshieldRisk;
-    abuseConfidence = Math.max(sfsConfidence, dshieldEst);
-  }
-
-  const totalReports = sfsReports + dshieldAttacks;
-  const highlights: string[] = [];
-  if (s100.listed) {
-    highlights.push(`AbuseIPDB S100 Verified 1d/7d Dataset: 100% Confidence (${s100.meta || 'Active Abuse'})`);
-  }
-  if (sfsReports > 0 || sfsConfidence > 0) {
-    highlights.push(`StopForumSpam Live Abuse: ${sfsConfidence}% confidence (${sfsReports} reports, last seen ${sfs.lastseen || 'recent'})`);
-  }
-  if (dshieldAttacks > 0) {
-    highlights.push(`SANS ISC DShield Sensors: ${dshieldAttacks} attack packets logged against ${dshield.count || 1} target(s)`);
-  }
-  if (dshield.asabusecontact) {
-    highlights.push(`ASN Abuse Contact: ${dshield.asabusecontact}`);
-  }
-
-  if (abuseConfidence >= 65) {
-    return {
-      providerId: 'abuseipdb',
-      providerName: 'AbuseIPDB S100 & Community Abuse',
-      category: 'Reputation & Blocklists',
-      status: 'malicious',
-      verdictSummary: s100.listed
-        ? tr(
-            lang,
-            `CONFIRMED 100% ABUSE CONFIDENCE in AbuseIPDB S100${sfsReports > 0 ? ` + ${sfsReports} StopForumSpam reports (${sfsConfidence}%)` : ''}${dshieldAttacks > 0 ? ` + ${dshieldAttacks} SANS DShield hits` : ''}.`,
-            `TERKONFIRMASI 100% ABUSE CONFIDENCE di AbuseIPDB S100${sfsReports > 0 ? ` + ${sfsReports} laporan StopForumSpam (${sfsConfidence}%)` : ''}${dshieldAttacks > 0 ? ` + ${dshieldAttacks} serangan SANS DShield` : ''}.`
-          )
-        : tr(
-            lang,
-            `High Community Abuse Confidence: ${abuseConfidence}% (${totalReports} live StopForumSpam/DShield abuse reports).`,
-            `Skor Abuse Confidence Tinggi: ${abuseConfidence}% (${totalReports} laporan live StopForumSpam/DShield).`
-          ),
-      moduleScore: abuseConfidence,
-      scoreContribution: Math.round(abuseConfidence * 0.54),
-      latencyMs: Date.now() - t0,
-      cached: s100.listed && sfsRes.cached,
-      failoverSource: s100.listed ? 'AbuseIPDB S100 + StopForumSpam' : 'StopForumSpam + SANS DShield',
-      pivotedFrom,
-      metrics: [
-        { label: 'Abuse Confidence', value: `${abuseConfidence}%`, highlight: 'danger' },
-        { label: 'Live Abuse Reports', value: s100.listed ? (totalReports > 0 ? `S100 + ${totalReports}` : 'S100 Verified') : totalReports, highlight: 'danger' },
-        { label: 'AbuseIPDB S100', value: s100.listed ? 'LISTED (100%)' : 'Unlisted', highlight: s100.listed ? 'danger' : 'neutral' },
-        { label: 'StopForumSpam', value: sfsConfidence > 0 ? `${sfsConfidence}% (${sfsReports})` : '0%', highlight: sfsConfidence >= 50 ? 'danger' : 'neutral' },
-      ],
-      tags: [
-        ...(s100.listed ? ['abuseipdb-s100'] : []),
-        'high-abuse-confidence',
-      ],
-      links: [
-        { label: 'AbuseIPDB Portal', url: `https://www.abuseipdb.com/check/${ip}` },
-        { label: 'SANS DShield', url: `https://isc.sans.edu/ipinfo/${ip}` },
-      ],
-      highlights,
-      raw: {
-        abuseConfidence,
-        inAbuseIpDbS100: s100.listed,
-        s100Meta: s100.meta,
-        stopForumSpam: sfs,
-        sansDshield: dshield,
-      },
-    };
-  }
-
-  if (abuseConfidence >= 20) {
-    return {
-      providerId: 'abuseipdb',
-      providerName: 'AbuseIPDB S100 & Community Abuse',
-      category: 'Reputation & Blocklists',
-      status: 'suspicious',
-      verdictSummary: tr(
-        lang,
-        `Moderate Abuse Confidence: ${abuseConfidence}% (${totalReports} live community reports).`,
-        `Skor Abuse Confidence Sedang: ${abuseConfidence}% (${totalReports} laporan komunitas live).`
-      ),
-      moduleScore: abuseConfidence,
-      scoreContribution: Math.round(abuseConfidence * 0.4),
-      latencyMs: Date.now() - t0,
-      cached: sfsRes.cached,
-      pivotedFrom,
-      metrics: [
-        { label: 'Abuse Confidence', value: `${abuseConfidence}%`, highlight: 'warning' },
-        { label: 'Live Abuse Reports', value: totalReports, highlight: 'warning' },
-      ],
-      tags: ['elevated-abuse-signals'],
-      links: [{ label: 'AbuseIPDB Portal', url: `https://www.abuseipdb.com/check/${ip}` }],
-      highlights,
-      raw: { abuseConfidence, inAbuseIpDbS100: false, stopForumSpam: sfs, sansDshield: dshield },
-    };
-  }
-
-  return {
-    providerId: 'abuseipdb',
-    providerName: 'AbuseIPDB S100 & Community Abuse',
-    category: 'Reputation & Blocklists',
-    status: 'clean',
-    verdictSummary: tr(
-      lang,
-      '0% Abuse Confidence across AbuseIPDB S100 (115k+ IPs), StopForumSpam, and SANS DShield.',
-      '0% Abuse Confidence di dataset AbuseIPDB S100 (115rb+ IP), StopForumSpam, dan SANS DShield.'
-    ),
-    moduleScore: 0,
-    scoreContribution: 0,
-    latencyMs: Date.now() - t0,
-    cached: sfsRes.cached,
-    pivotedFrom,
-    metrics: [
-      { label: 'Abuse Confidence', value: '0% (Clean)', highlight: 'success' },
-      { label: 'Live Abuse Reports', value: 0, highlight: 'success' },
-    ],
-    tags: [],
-    links: [{ label: 'AbuseIPDB Portal', url: `https://www.abuseipdb.com/check/${ip}` }],
-    highlights,
-    raw: { abuseConfidence: 0, inAbuseIpDbS100: false, stopForumSpam: sfs, sansDshield: dshield },
-  };
-}
-
-// ============================================================================
-// 18. VirusTotal & Multi-Vendor AV/Reputation Consensus Engine
-// ============================================================================
-export async function analyzeVirusTotalConsensus(params: {
-  ioc: string;
-  iocType: IOCType;
-  lang: Language;
-  forceRefresh?: boolean;
-  cymruAvPercent?: number;
-  flaggedVendors: string[];
-  totalVendorsEvaluated: number;
-  isBenignRiot?: boolean;
-}): Promise<AnalyzerResult> {
-  const t0 = Date.now();
-  const { ioc, iocType, lang, forceRefresh = false } = params;
-
-  if (iocType === 'cve' || iocType === 'ipv6') {
-    return {
-      providerId: 'virustotal',
-      providerName: 'VirusTotal Multi-AV & Vendor Consensus',
-      category: 'Malware, Phishing & C2',
-      status: 'not_applicable',
-      verdictSummary: tr(
-        lang,
-        'Applicable to IPv4, Domain, URL, and File Hashes (MD5/SHA1/SHA256).',
-        'Berlaku untuk IPv4, Domain, URL, dan File Hash (MD5/SHA1/SHA256).'
-      ),
-      moduleScore: 0,
-      scoreContribution: 0,
-      latencyMs: 0,
-      cached: false,
-      metrics: [],
-      tags: [],
-      links: [],
-      highlights: [],
-      raw: null,
-    };
-  }
-
-  let guiLink = `https://www.virustotal.com/gui/search/${encodeURIComponent(ioc)}`;
-  if (iocType === 'ipv4') guiLink = `https://www.virustotal.com/gui/ip-address/${ioc}`;
-  else if (iocType === 'domain') guiLink = `https://www.virustotal.com/gui/domain/${ioc}`;
-  else if (iocType === 'url') {
-    const urlSha256 = crypto.createHash('sha256').update(ioc).digest('hex');
-    guiLink = `https://www.virustotal.com/gui/url/${urlSha256}`;
-  } else if (['md5', 'sha1', 'sha256'].includes(iocType)) {
-    guiLink = `https://www.virustotal.com/gui/file/${ioc}`;
-  }
-
-  // 100% Keyless Multi-AV Sandbox Plugins (ClamAV, Avast, Cuckoo, YARA) + Associated Malware Samples
-  const sandboxDetections: string[] = [];
-  let associatedSamplesCount = 0;
-
-  if (['md5', 'sha1', 'sha256'].includes(iocType)) {
-    const { data } = await executeWithResilience<Record<string, unknown>>(
-      `vt_keyless_hash:${ioc}`,
-      {
-        forceRefresh,
-        ttlMs: 60 * 60 * 1000,
-        providers: [
-          {
-            name: 'Multi-AV Sandbox Analysis',
-            run: () =>
-              shieldedFetchJson(
-                `https://otx.alienvault.com/api/v1/indicators/file/${encodeURIComponent(ioc)}/analysis`,
-                { headers: { 'User-Agent': USER_AGENT }, timeoutMs: 4000, accept404Json: true }
-              ),
-          },
-        ],
-        fallbackValue: {},
-      }
-    );
-
-    const plugins = (((data.analysis as Record<string, unknown>) || {}).plugins || {}) as Record<
-      string,
-      { results?: Record<string, unknown> }
-    >;
-    for (const [engineName, plug] of Object.entries(plugins)) {
-      const det = plug?.results?.detection || plug?.results?.alerts;
-      if (typeof det === 'string' && det.trim()) {
-        sandboxDetections.push(`${engineName.toUpperCase()}: ${det}`);
-      } else if (Array.isArray(det) && det.length > 0) {
-        sandboxDetections.push(`${engineName.toUpperCase()}: ${String(det[0])}`);
-      }
-    }
-  } else if (iocType === 'ipv4' || iocType === 'domain' || iocType === 'url') {
-    let otxSection = iocType === 'ipv4' ? 'IPv4' : 'domain';
-    let lookupVal = ioc;
-    if (iocType === 'url') {
-      try {
-        lookupVal = new URL(ioc).hostname;
-        if (/^\d+\.\d+\.\d+\.\d+$/.test(lookupVal)) otxSection = 'IPv4';
-      } catch {
-        lookupVal = ioc;
-      }
-    }
-    const { data } = await executeWithResilience<{ count?: number; data?: { detections?: Record<string, string> }[] }>(
-      `vt_keyless_mal:${otxSection}:${lookupVal}`,
-      {
-        forceRefresh,
-        ttlMs: 45 * 60 * 1000,
-        providers: [
-          {
-            name: 'Associated Malware Samples',
-            run: () =>
-              shieldedFetchJson(
-                `https://otx.alienvault.com/api/v1/indicators/${otxSection}/${encodeURIComponent(lookupVal)}/malware`,
-                { headers: { 'User-Agent': USER_AGENT }, timeoutMs: 3800 }
-              ),
-          },
-        ],
-        fallbackValue: { count: 0, data: [] },
-      }
-    );
-    associatedSamplesCount = data.count || (data.data?.length ?? 0);
-    for (const sample of (data.data || []).slice(0, 4)) {
-      if (sample.detections) {
-        for (const [av, sig] of Object.entries(sample.detections)) {
-          if (sig) sandboxDetections.push(`${av.toUpperCase()}: ${sig}`);
-        }
-      }
-    }
-  }
-
-  // Build unified multi-vendor consensus score (analogous to VirusTotal vendor ratio!)
-  const flaggedSet = new Set<string>(params.isBenignRiot ? [] : params.flaggedVendors);
-  for (const s of sandboxDetections) flaggedSet.add(s.split(':')[0]);
-  const cymruPct = params.cymruAvPercent || 0;
-  if (cymruPct >= 20) flaggedSet.add(`Team Cymru MHR (${cymruPct}% AV)`);
-  if (associatedSamplesCount > 0 && !params.isBenignRiot) {
-    flaggedSet.add(`Malware Samples (${associatedSamplesCount})`);
-  }
-
-  const flaggedList = Array.from(flaggedSet);
-  const flaggedCount = flaggedList.length;
-  const vendorDenominator = Math.max(params.totalVendorsEvaluated, flaggedCount + 12, 24);
-
-  const computedScore =
-    cymruPct >= 50
-      ? Math.max(cymruPct, Math.min(100, 60 + flaggedCount * 10))
-      : flaggedCount >= 4
-      ? Math.min(100, 68 + (flaggedCount - 3) * 8)
-      : flaggedCount >= 2
-      ? 45 + flaggedCount * 10
-      : flaggedCount === 1
-      ? 30
-      : 0;
-
-  if (computedScore >= 55) {
-    return {
-      providerId: 'virustotal',
-      providerName: 'Multi-AV & Vendor Consensus (VT Link)',
-      category: 'Malware, Phishing & C2',
-      status: 'malicious',
-      verdictSummary: tr(
-        lang,
-        `KEYLESS CONSENSUS (${computedScore}/100): ${flaggedCount}/${vendorDenominator} public threat feeds & AV engines flagged this indicator (${flaggedList.slice(0, 3).join(', ')}).`,
-        `KONSENSUS KEYLESS (${computedScore}/100): ${flaggedCount}/${vendorDenominator} feed ancaman publik & engine AV menandai indikator ini (${flaggedList.slice(0, 3).join(', ')}).`
-      ),
-      moduleScore: computedScore,
-      scoreContribution: Math.min(55, Math.round(computedScore * 0.55)),
-      latencyMs: Date.now() - t0,
-      cached: false,
-      failoverSource: 'Keyless 32-Source Consensus',
-      metrics: [
-        { label: 'Keyless Feed Hits', value: `${flaggedCount} / ${vendorDenominator}`, highlight: 'danger' },
-        { label: 'Consensus Score', value: `${computedScore} / 100`, highlight: 'danger' },
-        { label: 'Sandbox / AV Hits', value: sandboxDetections.length ? sandboxDetections.length : cymruPct ? `${cymruPct}% MHR` : 0, highlight: sandboxDetections.length || cymruPct ? 'danger' : 'neutral' },
-        { label: 'Malware Samples', value: associatedSamplesCount, highlight: associatedSamplesCount > 0 ? 'danger' : 'neutral' },
-      ],
-      tags: ['multi-vendor-malicious'],
-      links: [{ label: 'Inspect on VirusTotal', url: guiLink }],
-      highlights: [
-        ...sandboxDetections.slice(0, 2),
-        ...(flaggedList.length ? [`Flagged by: ${flaggedList.slice(0, 6).join(', ')}`] : []),
-      ],
-      raw: {
-        vendorDetections: flaggedCount,
-        vendorDenominator,
-        consensusScore: computedScore,
-        flaggedVendors: flaggedList,
-        sandboxDetections,
-        associatedSamplesCount,
-      },
-    };
-  }
-
-  if (computedScore >= 20) {
-    return {
-      providerId: 'virustotal',
-      providerName: 'Multi-AV & Vendor Consensus (VT Link)',
-      category: 'Malware, Phishing & C2',
-      status: 'suspicious',
-      verdictSummary: tr(
-        lang,
-        `KEYLESS SUSPICIOUS (${computedScore}/100): ${flaggedCount}/${vendorDenominator} public feed(s) flagged anomalies (${flaggedList.join(', ')}).`,
-        `MENCURIGAKAN KEYLESS (${computedScore}/100): ${flaggedCount}/${vendorDenominator} feed publik menandai anomali (${flaggedList.join(', ')}).`
-      ),
-      moduleScore: computedScore,
-      scoreContribution: Math.round(computedScore * 0.4),
-      latencyMs: Date.now() - t0,
-      cached: false,
-      failoverSource: 'Keyless 32-Source Consensus',
-      metrics: [
-        { label: 'Keyless Feed Hits', value: `${flaggedCount} / ${vendorDenominator}`, highlight: 'warning' },
-        { label: 'Consensus Score', value: `${computedScore} / 100`, highlight: 'warning' },
-      ],
-      tags: ['multi-vendor-suspicious'],
-      links: [{ label: 'Inspect on VirusTotal', url: guiLink }],
-      highlights: flaggedList.length ? [`Flagged by: ${flaggedList.join(', ')}`] : [],
-      raw: { vendorDetections: flaggedCount, vendorDenominator, consensusScore: computedScore, flaggedVendors: flaggedList },
-    };
-  }
-
-  return {
-    providerId: 'virustotal',
-    providerName: 'Multi-AV & Vendor Consensus (VT Link)',
-    category: 'Malware, Phishing & C2',
-    status: 'clean',
-    verdictSummary: tr(
-      lang,
-      `0/${vendorDenominator} public threat feeds & multi-AV engines flagged this indicator (Score: 0/100).`,
-      `0/${vendorDenominator} feed ancaman publik & engine multi-AV menandai indikator ini (Skor: 0/100).`
-    ),
-    moduleScore: 0,
-    scoreContribution: 0,
-    latencyMs: Date.now() - t0,
-    cached: false,
-    failoverSource: 'Keyless 32-Source Consensus',
-    metrics: [
-      { label: 'Keyless Feed Hits', value: `0 / ${vendorDenominator}`, highlight: 'success' },
-      { label: 'Consensus Score', value: '0 / 100', highlight: 'success' },
-    ],
-    tags: [],
-    links: [{ label: 'Inspect on VirusTotal', url: guiLink }],
-    highlights: [],
-    raw: { vendorDetections: 0, vendorDenominator, consensusScore: 0, flaggedVendors: [] },
-  };
-}

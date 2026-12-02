@@ -82,6 +82,7 @@ export const InvestigationView: React.FC<InvestigationViewProps> = ({
   const [showDefanged, setShowDefanged] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [analyzerFilter, setAnalyzerFilter] = useState<'all' | 'alerts' | 'active'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [expandedRawId, setExpandedRawId] = useState<string | null>(null);
 
   const copyText = (key: string, text: string) => {
@@ -109,17 +110,35 @@ export const InvestigationView: React.FC<InvestigationViewProps> = ({
     ['malicious', 'suspicious', 'clean', 'benign', 'info', 'not_found'].includes(a.status)
   ).length;
 
-  const filteredAnalyzers = report.analyzers.filter((a) => {
-    if (analyzerFilter === 'alerts') {
-      return a.status === 'malicious' || a.status === 'suspicious';
-    }
-    if (analyzerFilter === 'active') {
-      return ['malicious', 'suspicious', 'clean', 'benign', 'info', 'not_found'].includes(
-        a.status
-      );
-    }
-    return true;
-  });
+  const STATUS_SORT_ORDER: Record<AnalyzerResult['status'], number> = {
+    malicious: 0,
+    suspicious: 1,
+    benign: 2,
+    info: 3,
+    clean: 4,
+    not_found: 5,
+    error: 6,
+    not_applicable: 7,
+  };
+
+  const filteredAnalyzers = report.analyzers
+    .filter((a) => {
+      if (categoryFilter !== 'ALL' && a.category !== categoryFilter) return false;
+      if (analyzerFilter === 'alerts') {
+        return a.status === 'malicious' || a.status === 'suspicious';
+      }
+      if (analyzerFilter === 'active') {
+        return ['malicious', 'suspicious', 'clean', 'benign', 'info', 'not_found'].includes(
+          a.status
+        );
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const ordDiff = (STATUS_SORT_ORDER[a.status] ?? 9) - (STATUS_SORT_ORDER[b.status] ?? 9);
+      if (ordDiff !== 0) return ordDiff;
+      return (b.moduleScore || 0) - (a.moduleScore || 0);
+    });
 
   const kevCount = report.vulnerabilities.filter((v) => v.inCisaKev).length;
   const luceneCount = report.responsePlaybook.luceneQueries?.length || 0;
@@ -965,37 +984,62 @@ export const InvestigationView: React.FC<InvestigationViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: 18-MODULE TELEMETRY MATRIX */}
+      {/* TAB 3: STANDALONE PER-PLATFORM TELEMETRY MATRIX (ZERO MERGED CARDS) */}
       {activeTab === 'analyzers' && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {[
-              {
-                id: 'all',
-                label: `${t('ALL MODULES', 'SEMUA MODUL')} (${report.analyzers.length})`,
-              },
-              {
-                id: 'alerts',
-                label: `${t('THREAT HITS', 'DETEKSI ANCAMAN')} (${alertAnalyzersCount})`,
-              },
-              {
-                id: 'active',
-                label: `${t('EXECUTED', 'DIEKSEKUSI')} (${activeAnalyzersCount})`,
-              },
-            ].map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setAnalyzerFilter(f.id as 'all' | 'alerts' | 'active')}
-                className={`px-3 py-1 rounded text-[11px] font-mono font-semibold border transition ${
-                  analyzerFilter === f.id
-                    ? 'bg-sky-500/10 border-sky-500/40 text-sky-300'
-                    : 'border-[#1A2232] text-slate-500 hover:text-slate-300'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                {
+                  id: 'all',
+                  label: `${t('ALL PLATFORMS', 'SEMUA PLATFORM')} (${report.analyzers.length})`,
+                },
+                {
+                  id: 'alerts',
+                  label: `${t('THREAT HITS', 'DETEKSI ANCAMAN')} (${alertAnalyzersCount})`,
+                },
+                {
+                  id: 'active',
+                  label: `${t('EXECUTED', 'DIEKSEKUSI')} (${activeAnalyzersCount})`,
+                },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setAnalyzerFilter(f.id as 'all' | 'alerts' | 'active')}
+                  className={`px-3 py-1 rounded text-[11px] font-mono font-semibold border transition ${
+                    analyzerFilter === f.id
+                      ? 'bg-sky-500/10 border-sky-500/40 text-sky-300'
+                      : 'border-[#1A2232] text-slate-500 hover:text-slate-300'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1 text-[10.5px] font-mono">
+              {[
+                { id: 'ALL', label: t('All Categories', 'Semua Kategori') },
+                { id: 'Reputation & Blocklists', label: t('Reputation', 'Reputasi') },
+                { id: 'Malware, Phishing & C2', label: t('Malware & C2', 'Malware & C2') },
+                { id: 'Exposure & Infrastructure', label: t('Infra & DNS', 'Infra & DNS') },
+                { id: 'Vulnerability & ATT&CK', label: t('Vuln & ATT&CK', 'Vuln & ATT&CK') },
+              ].map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setCategoryFilter(cat.id)}
+                  className={`px-2 py-1 rounded border transition ${
+                    categoryFilter === cat.id
+                      ? 'bg-[#152033] border-sky-500/40 text-white'
+                      : 'border-[#161E2E] text-slate-500 hover:text-slate-300'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">

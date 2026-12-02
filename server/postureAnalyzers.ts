@@ -73,7 +73,7 @@ async function fetchRpkiAndAbuseContact(params: {
                 data?: { asns?: string[]; prefix?: string };
               }>(
                 `https://stat.ripe.net/data/network-info/data.json?resource=${encodeURIComponent(targetIp)}`,
-                { headers: { 'User-Agent': USER_AGENT }, timeoutMs: 3500 }
+                { headers: { 'User-Agent': USER_AGENT }, timeoutMs: 5500 }
               );
               if (!asnNum && netInfo.data?.asns?.[0]) asnNum = String(netInfo.data.asns[0]);
               if (!prefix && netInfo.data?.prefix) prefix = String(netInfo.data.prefix);
@@ -91,7 +91,7 @@ async function fetchRpkiAndAbuseContact(params: {
                   };
                 }>(
                   `https://stat.ripe.net/data/rpki-validation/data.json?resource=${encodeURIComponent(asnNum)}&prefix=${encodeURIComponent(prefix)}`,
-                  { headers: { 'User-Agent': USER_AGENT }, timeoutMs: 3800 }
+                  { headers: { 'User-Agent': USER_AGENT }, timeoutMs: 6000 }
                 ).catch(() => null)
               : Promise.resolve(null),
 
@@ -102,7 +102,7 @@ async function fetchRpkiAndAbuseContact(params: {
               };
             }>(
               `https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=${encodeURIComponent(asnNum || targetIp)}`,
-              { headers: { 'User-Agent': USER_AGENT }, timeoutMs: 3600 }
+              { headers: { 'User-Agent': USER_AGENT }, timeoutMs: 5500 }
             ).catch(() => null),
           ]);
 
@@ -351,7 +351,7 @@ async function evaluateDomainEmailDnsPosture(
   });
 }
 
-export async function analyzeRpkiAndEmailPosture(params: {
+export async function analyzeRpkiAndEmailPostureSplit(params: {
   ioc: string;
   iocType: IOCType;
   targetIp: string | null;
@@ -362,7 +362,8 @@ export async function analyzeRpkiAndEmailPosture(params: {
   forceRefresh?: boolean;
   pivotedFrom?: string;
 }): Promise<{
-  result: AnalyzerResult;
+  rpkiRes: AnalyzerResult;
+  emailPostureRes: AnalyzerResult;
   rpkiStatus?: 'valid' | 'invalid' | 'unknown';
   rpkiRoas?: string[];
   abuseContactEmail?: string;
@@ -371,33 +372,11 @@ export async function analyzeRpkiAndEmailPosture(params: {
   const t0 = Date.now();
   const { ioc, iocType, targetIp, asn, bgpPrefix, extractedHost, lang, forceRefresh = false, pivotedFrom } = params;
 
-  const isDomainLike = (iocType === 'domain' || iocType === 'url') && Boolean(extractedHost || ioc) && !/^\d+\.\d+\.\d+\.\d+$/.test(extractedHost || ioc);
+  const isDomainLike =
+    (iocType === 'domain' || iocType === 'url') &&
+    Boolean(extractedHost || ioc) &&
+    !/^\d+\.\d+\.\d+\.\d+$/.test(extractedHost || ioc);
   const canCheckRpki = Boolean(targetIp && /^\d+\.\d+\.\d+\.\d+$/.test(targetIp));
-
-  if (!isDomainLike && !canCheckRpki) {
-    return {
-      result: {
-        providerId: 'rpki_email_posture',
-        providerName: 'RPKI BGP ROV & Email/DNS Posture',
-        category: 'Exposure & Infrastructure',
-        status: 'not_applicable',
-        verdictSummary: tr(
-          lang,
-          'Applicable to IPv4, Domain, and URL infrastructure.',
-          'Berlaku untuk infrastruktur IPv4, Domain, dan URL.'
-        ),
-        moduleScore: 0,
-        scoreContribution: 0,
-        latencyMs: 0,
-        cached: false,
-        metrics: [],
-        tags: [],
-        links: [],
-        highlights: [],
-        raw: null,
-      },
-    };
-  }
 
   const [rpkiOutcome, emailOutcome] = await Promise.all([
     canCheckRpki && targetIp
@@ -408,137 +387,151 @@ export async function analyzeRpkiAndEmailPosture(params: {
       : Promise.resolve(null),
   ]);
 
+  const dt = Date.now() - t0;
   const rpki = rpkiOutcome?.data;
   const email = emailOutcome?.data;
-  const cached = Boolean(rpkiOutcome?.cached || emailOutcome?.cached);
 
-  const metrics: AnalyzerResult['metrics'] = [];
-  const tags: string[] = [];
-  const highlights: string[] = [];
-  const links: { label: string; url: string }[] = [];
-
-  let status: AnalyzerResult['status'] = 'info';
-  let scoreContribution = 0;
-  let moduleScore = 0;
-
-  if (rpki?.status) {
-    metrics.push({
-      label: 'RPKI BGP ROV',
-      value: rpki.status.toUpperCase(),
-      highlight: rpki.status === 'valid' ? 'success' : rpki.status === 'invalid' ? 'danger' : 'warning',
-    });
-    if (rpki.status === 'invalid') {
-      status = 'malicious';
-      scoreContribution += 34;
-      moduleScore = Math.max(moduleScore, 88);
-      tags.push('rpki-invalid', 'bgp-hijack-risk');
-      highlights.push(
-        tr(
-          lang,
-          `CRITICAL: RPKI Route Origin Validation INVALID for ${rpki.asnUsed} (${rpki.prefixUsed}) — potential BGP hijack or unauthorized announcement!`,
-          `KRITIS: Validasi RPKI INVALID untuk ${rpki.asnUsed} (${rpki.prefixUsed}) — indikasi pembajakan rute BGP / route leak!`
-        )
-      );
-    } else if (rpki.status === 'unknown') {
-      tags.push('rpki-not-signed');
-      moduleScore = Math.max(moduleScore, 15);
-    } else {
-      tags.push('rpki-valid');
-    }
-    if (rpki.roas.length > 0) {
-      highlights.push(`Covering ROA: ${rpki.roas[0]}`);
-    }
+  // 1. Standalone RIPE Stat RPKI BGP ROV card
+  let rpkiRes: AnalyzerResult;
+  if (!canCheckRpki) {
+    rpkiRes = {
+      providerId: 'ripe_rpki',
+      providerName: 'RIPE Stat RPKI BGP ROV',
+      category: 'Exposure & Infrastructure',
+      status: 'not_applicable',
+      verdictSummary: tr(lang, 'Applicable to public IPv4 / resolved domain hosts.', 'Berlaku untuk IPv4 publik / domain yang teresolusi.'),
+      moduleScore: 0,
+      scoreContribution: 0,
+      latencyMs: 0,
+      cached: false,
+      metrics: [],
+      tags: [],
+      links: [],
+      highlights: [],
+      raw: null,
+    };
+  } else {
+    const rpkiStatus = rpki?.status;
+    const isInvalid = rpkiStatus === 'invalid';
+    rpkiRes = {
+      providerId: 'ripe_rpki',
+      providerName: 'RIPE Stat RPKI BGP ROV',
+      category: 'Exposure & Infrastructure',
+      status: isInvalid ? 'malicious' : 'info',
+      verdictSummary:
+        isInvalid
+          ? tr(
+              lang,
+              `CRITICAL: RPKI Route Origin Validation INVALID for ${rpki?.asnUsed} (${rpki?.prefixUsed}) — potential BGP hijack!`,
+              `KRITIS: Validasi RPKI INVALID untuk ${rpki?.asnUsed} (${rpki?.prefixUsed}) — potensi pembajakan rute BGP!`
+            )
+          : rpkiStatus
+          ? `RPKI ROV: ${rpkiStatus.toUpperCase()}${rpki?.prefixUsed ? ` (${rpki.prefixUsed})` : ''}${rpki?.abuseContact ? ` · Abuse: ${rpki.abuseContact}` : ''}`
+          : tr(lang, 'RIPE Stat RPKI query completed with no covering ROA data.', 'Kueri RIPE Stat RPKI selesai tanpa data ROA.'),
+      moduleScore: isInvalid ? 88 : rpkiStatus === 'unknown' ? 15 : 0,
+      scoreContribution: isInvalid ? 34 : 0,
+      latencyMs: dt,
+      cached: Boolean(rpkiOutcome?.cached),
+      failoverSource: 'stat.ripe.net',
+      pivotedFrom,
+      metrics: [
+        {
+          label: 'RPKI Status',
+          value: (rpkiStatus || 'UNAVAILABLE').toUpperCase(),
+          highlight: rpkiStatus === 'valid' ? 'success' : isInvalid ? 'danger' : 'warning',
+        },
+        {
+          label: 'ASN Abuse Contact',
+          value: rpki?.abuseContact || '—',
+          highlight: rpki?.abuseContact ? 'info' : 'neutral',
+        },
+      ],
+      tags: isInvalid
+        ? ['rpki-invalid', 'bgp-hijack-risk']
+        : rpkiStatus === 'valid'
+        ? ['rpki-valid']
+        : rpkiStatus === 'unknown'
+        ? ['rpki-not-signed']
+        : [],
+      links: [
+        {
+          label: 'RIPE Stat BGPlay',
+          url: `https://stat.ripe.net/app/launchpad/${encodeURIComponent(rpki?.prefixUsed || targetIp || '')}`,
+        },
+      ],
+      highlights: rpki?.roas?.length ? [`Covering ROA: ${rpki.roas[0]}`] : [],
+      raw: (rpki || null) as Record<string, unknown> | null,
+    };
   }
 
-  if (rpki?.abuseContact) {
-    metrics.push({
-      label: 'ASN Abuse Contact',
-      value: rpki.abuseContact,
-      highlight: 'info',
-    });
-  }
-
-  if (email) {
-    metrics.push({
-      label: 'Email/DNS Grade',
-      value: `${email.grade} (${email.score}/100)`,
-      highlight:
-        email.grade === 'A+' || email.grade === 'A'
-          ? 'success'
-          : email.grade === 'B' || email.grade === 'C'
-          ? 'warning'
-          : 'danger',
-    });
-    metrics.push({
-      label: 'DMARC / SPF',
-      value: `${email.dmarcPolicy || 'none'} / ${email.spfPolicy || 'none'}`,
-      highlight: email.spoofingRisk === 'LOW' ? 'success' : email.spoofingRisk === 'CRITICAL' ? 'danger' : 'warning',
-    });
-    metrics.push({
-      label: 'DNSSEC (AD)',
-      value: email.dnssecValid ? 'SIGNED & VALID' : 'Unsigned',
-      highlight: email.dnssecValid ? 'success' : 'neutral',
-    });
-
-    if (email.spfPolicy === 'pass-all (+all)') {
-      if (status !== 'malicious') status = 'suspicious';
-      scoreContribution += 14;
-      moduleScore = Math.max(moduleScore, 70);
-      tags.push('spf-pass-all-critical');
-    } else if (email.spoofingRisk === 'CRITICAL') {
-      if (status === 'info') status = 'suspicious';
-      moduleScore = Math.max(moduleScore, 42);
-      tags.push('domain-spoofable');
-    } else if (email.spoofingRisk === 'HIGH') {
-      moduleScore = Math.max(moduleScore, 24);
-    }
-
-    if (email.dnssecValid) tags.push('dnssec-signed');
-    for (const f of email.findings.slice(0, 3)) highlights.push(f);
-  }
-
-  if (rpki?.prefixUsed || targetIp) {
-    links.push({
-      label: 'RIPE Stat BGPlay',
-      url: `https://stat.ripe.net/app/launchpad/${encodeURIComponent(rpki?.prefixUsed || targetIp || '')}`,
-    });
-  }
-
-  const summaryParts: string[] = [];
-  if (rpki?.status) {
-    summaryParts.push(
-      rpki.status === 'invalid'
-        ? tr(lang, `RPKI INVALID (${rpki.asnUsed} ${rpki.prefixUsed} — BGP Hijack Risk!)`, `RPKI INVALID (${rpki.asnUsed} ${rpki.prefixUsed} — Risiko BGP Hijack!)`)
-        : `RPKI ${rpki.status.toUpperCase()}${rpki.abuseContact ? ` · Abuse: ${rpki.abuseContact}` : ''}`
-    );
-  }
-  if (email) {
-    summaryParts.push(
-      `Email/DNS Grade ${email.grade} (DMARC: ${email.dmarcPolicy}, SPF: ${email.spfPolicy}, DNSSEC: ${email.dnssecValid ? 'Valid' : 'No'})`
-    );
+  // 2. Standalone Email & DNS Security Posture card
+  let emailPostureRes: AnalyzerResult;
+  if (!isDomainLike || !email) {
+    emailPostureRes = {
+      providerId: 'email_dns_posture',
+      providerName: 'Email & DNS Security Posture',
+      category: 'Exposure & Infrastructure',
+      status: 'not_applicable',
+      verdictSummary: tr(lang, 'Applicable to Domain & URL indicators.', 'Berlaku untuk indikator Domain & URL.'),
+      moduleScore: 0,
+      scoreContribution: 0,
+      latencyMs: 0,
+      cached: false,
+      metrics: [],
+      tags: [],
+      links: [],
+      highlights: [],
+      raw: null,
+    };
+  } else {
+    const isCriticalSpf = email.spfPolicy === 'pass-all (+all)';
+    emailPostureRes = {
+      providerId: 'email_dns_posture',
+      providerName: 'Email & DNS Security Posture',
+      category: 'Exposure & Infrastructure',
+      status: isCriticalSpf || email.spoofingRisk === 'CRITICAL' ? 'suspicious' : 'info',
+      verdictSummary: `Grade ${email.grade} (${email.score}/100) — DMARC: ${email.dmarcPolicy}, SPF: ${email.spfPolicy}, DNSSEC: ${email.dnssecValid ? 'Signed Valid' : 'Unsigned'}, CAA: ${email.caaRecords.length}.`,
+      moduleScore: isCriticalSpf ? 70 : email.spoofingRisk === 'CRITICAL' ? 42 : email.spoofingRisk === 'HIGH' ? 24 : 0,
+      scoreContribution: isCriticalSpf ? 14 : 0,
+      latencyMs: dt,
+      cached: Boolean(emailOutcome?.cached),
+      failoverSource: 'Live DNS + Google DoH DNSSEC',
+      metrics: [
+        {
+          label: 'Security Grade',
+          value: `${email.grade} (${email.score}/100)`,
+          highlight: email.grade === 'A+' || email.grade === 'A' ? 'success' : email.grade === 'B' || email.grade === 'C' ? 'warning' : 'danger',
+        },
+        {
+          label: 'DMARC / SPF',
+          value: `${email.dmarcPolicy || 'missing'} / ${email.spfPolicy || 'missing'}`,
+          highlight: email.spoofingRisk === 'LOW' ? 'success' : email.spoofingRisk === 'CRITICAL' ? 'danger' : 'warning',
+        },
+        {
+          label: 'DNSSEC (AD)',
+          value: email.dnssecValid ? 'SIGNED VALID' : 'Unsigned',
+          highlight: email.dnssecValid ? 'success' : 'neutral',
+        },
+        {
+          label: 'Spoofing Risk',
+          value: email.spoofingRisk,
+          highlight: email.spoofingRisk === 'LOW' ? 'success' : email.spoofingRisk === 'MEDIUM' ? 'warning' : 'danger',
+        },
+      ],
+      tags: [
+        ...(isCriticalSpf ? ['spf-pass-all-critical'] : []),
+        ...(email.spoofingRisk === 'CRITICAL' ? ['domain-spoofable'] : []),
+        ...(email.dnssecValid ? ['dnssec-signed'] : []),
+      ],
+      links: [{ label: 'Google DoH DNSSEC', url: `https://dns.google/query?name=${encodeURIComponent(extractedHost || ioc)}` }],
+      highlights: email.findings.slice(0, 3),
+      raw: email as unknown as Record<string, unknown>,
+    };
   }
 
   return {
-    result: {
-      providerId: 'rpki_email_posture',
-      providerName: 'RPKI BGP ROV & Email/DNS Posture',
-      category: 'Exposure & Infrastructure',
-      status,
-      verdictSummary:
-        summaryParts.join(' | ') ||
-        tr(lang, 'RPKI & DNS posture inspection completed.', 'Inspeksi RPKI & postur DNS selesai.'),
-      moduleScore,
-      scoreContribution,
-      latencyMs: Date.now() - t0,
-      cached,
-      failoverSource: 'RIPE Stat + DNS/Google DoH',
-      pivotedFrom,
-      metrics,
-      tags,
-      links,
-      highlights,
-      raw: { rpki, email },
-    },
+    rpkiRes,
+    emailPostureRes,
     rpkiStatus: rpki?.status,
     rpkiRoas: rpki?.roas,
     abuseContactEmail: rpki?.abuseContact,

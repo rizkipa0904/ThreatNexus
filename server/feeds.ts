@@ -401,16 +401,27 @@ export async function lookupPhishingFeeds(ioc: string, host?: string): Promise<{
   exactUrlMatch: boolean;
   urls: string[];
   sources: string[];
+  openPhishUrls: string[];
+  phishingDbMatched: boolean;
 }> {
   await ensurePhishingFeedsLoaded(false);
   const norm = ioc.trim().toLowerCase();
   const exactUrlMatch = Boolean(phishingUrlsMem?.has(norm));
   const lookupHost = (host || norm).toLowerCase();
   const hostEntry = phishingHostsMem?.get(lookupHost);
+  const sources = hostEntry?.sources || (exactUrlMatch ? ['OpenPhish Community'] : []);
+  const openPhishMatched = exactUrlMatch || sources.includes('OpenPhish Community');
+  const phishingDbMatched = sources.includes('Phishing.Database Active');
+  const openPhishUrls = openPhishMatched
+    ? (hostEntry?.urls || []).filter((u) => !u.endsWith(`://${lookupHost}/`) || exactUrlMatch)
+    : [];
+  if (exactUrlMatch && !openPhishUrls.includes(ioc)) openPhishUrls.unshift(ioc);
   return {
     exactUrlMatch,
     urls: hostEntry?.urls || [],
-    sources: hostEntry?.sources || (exactUrlMatch ? ['OpenPhish Community'] : []),
+    sources,
+    openPhishUrls: openPhishUrls.length ? openPhishUrls : openPhishMatched ? (hostEntry?.urls || [ioc]) : [],
+    phishingDbMatched,
   };
 }
 

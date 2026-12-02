@@ -234,8 +234,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="text-[11px] font-mono font-semibold uppercase tracking-[0.1em] text-slate-400 flex items-center gap-2 mb-4">
           <Layers className="w-3.5 h-3.5 text-sky-400" />
           {t(
-            `${providers.length || 23} ACTIVE INTELLIGENCE MODULES & FAILOVER TOPOLOGY (35+ GLOBAL SOURCES)`,
-            `${providers.length || 23} MODUL INTELIJEN AKTIF & TOPOLOGI FAILOVER (35+ SUMBER GLOBAL)`
+            `${providers.length || 38} STANDALONE THREAT INTEL PLATFORMS & FAILOVER TOPOLOGY (ZERO MERGED CARDS)`,
+            `${providers.length || 38} PLATFORM THREAT INTEL TERPISAH & TOPOLOGI FAILOVER (TANPA PENGGABUNGAN)`
           )}
         </div>
 
