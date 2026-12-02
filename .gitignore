@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dist-server/
+data/
+.vercel/
+.env
+*.zip
+.DS_Store
